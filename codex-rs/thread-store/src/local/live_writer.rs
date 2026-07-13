@@ -17,6 +17,7 @@ use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::error::reject_paginated_history_mode;
+use crate::types::append_items_match;
 use crate::types::canonical_history_mode_from_rollout_items;
 
 const ROLLOUT_SIZE_BYTES_METRIC: &str = "codex.rollout.size_bytes";
@@ -118,26 +119,50 @@ pub(super) async fn append_items(
     // A live append should always have a recorder: create/resume installs one, while
     // shutdown/discard/delete removes it. Keep the lookup defensive so late appends fail after
     // teardown.
-    let (recorder, history_mode) = store
-        .live_recorders
-        .lock()
-        .await
-        .get(&params.thread_id)
-        .map(|entry| (entry.recorder.clone(), entry.history_mode))
-        .ok_or(ThreadStoreError::ThreadNotFound {
-            thread_id: params.thread_id,
-        })?;
+    let (recorder, history_mode) = {
+        let mut live_recorders = store.live_recorders.lock().await;
+        let entry =
+            live_recorders
+                .get_mut(&params.thread_id)
+                .ok_or(ThreadStoreError::ThreadNotFound {
+                    thread_id: params.thread_id,
+                })?;
+        if let Some(previous_items) = entry.append_requests.get(&params.append_id) {
+            if append_items_match(previous_items, params.items.as_slice())? {
+                return Ok(());
+            }
+            return Err(ThreadStoreError::Conflict {
+                message: format!(
+                    "append id {} was already used for different items in thread {}",
+                    params.append_id, params.thread_id
+                ),
+            });
+        }
+        entry
+            .append_requests
+            .insert(params.append_id, params.items.clone());
+        (entry.recorder.clone(), entry.history_mode)
+    };
     let persisted_items = persisted_rollout_items(params.items.as_slice(), history_mode);
     if persisted_items.is_empty() {
         return Ok(());
     }
-    recorder
-        .record_canonical_items(persisted_items.as_slice())
-        .await
-        .map_err(thread_store_io_error)?;
+    let result = async {
+        recorder
+            .record_canonical_items(persisted_items.as_slice())
+            .await
+            .map_err(thread_store_io_error)?;
+        recorder.flush().await.map_err(thread_store_io_error)
+    }
+    .await;
     // LiveThread applies metadata immediately after append_items returns. Wait for the local
     // writer so SQLite never gets ahead of JSONL for accepted live appends.
-    recorder.flush().await.map_err(thread_store_io_error)
+    if result.is_err()
+        && let Some(entry) = store.live_recorders.lock().await.get_mut(&params.thread_id)
+    {
+        entry.append_requests.remove(&params.append_id);
+    }
+    result
 }
 
 pub(super) async fn persist_thread(

@@ -619,6 +619,7 @@ async fn thread_read_loaded_include_turns_reads_store_history_without_rollout_pa
     store
         .append_items(AppendThreadItemsParams {
             thread_id,
+            append_id: Uuid::now_v7(),
             items: store_history_items(),
         })
         .await?;
@@ -1555,6 +1556,7 @@ async fn seed_pathless_store_thread(
     store
         .append_items(AppendThreadItemsParams {
             thread_id,
+            append_id: Uuid::now_v7(),
             items: store_history_items(),
         })
         .await?;

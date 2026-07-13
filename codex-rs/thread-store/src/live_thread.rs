@@ -10,6 +10,7 @@ use codex_rollout::measure_and_filter_rollout_items;
 use codex_rollout::persisted_rollout_items;
 use tokio::sync::Mutex;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::AppendThreadItemsParams;
 use crate::CreateThreadParams;
@@ -164,6 +165,7 @@ impl LiveThread {
         self.thread_store
             .append_items(AppendThreadItemsParams {
                 thread_id: self.thread_id,
+                append_id: Uuid::now_v7(),
                 items: raw_items.to_vec(),
             })
             .await?;

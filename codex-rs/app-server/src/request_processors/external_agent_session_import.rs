@@ -262,6 +262,7 @@ impl ExternalAgentSessionImporter {
                 .thread_store
                 .append_items(AppendThreadItemsParams {
                     thread_id,
+                    append_id: uuid::Uuid::now_v7(),
                     items: rollout_items,
                 })
                 .await

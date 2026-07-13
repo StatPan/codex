@@ -13,6 +13,7 @@ mod update_thread_metadata;
 mod test_support;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::StateDbHandle;
@@ -21,6 +22,7 @@ use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
@@ -64,6 +66,10 @@ pub struct LocalThreadStore {
 
 struct LiveRecorderEntry {
     recorder: RolloutRecorder,
+    // JSONL does not persist append request identities. Retain them for the lifetime of the live
+    // writer so in-process retries do not duplicate history; durable stores must retain them
+    // across writer restarts.
+    append_requests: HashMap<Uuid, Vec<RolloutItem>>,
     // Local rollout files are materialized lazily, but metadata updates can arrive before the
     // canonical SessionMeta is durable. Retain the mode captured when live persistence was opened
     // so missing SQLite rows can still be seeded.
@@ -173,6 +179,7 @@ impl LocalThreadStore {
             Entry::Vacant(entry) => {
                 entry.insert(LiveRecorderEntry {
                     recorder,
+                    append_requests: HashMap::new(),
                     history_mode,
                 });
                 Ok(())
@@ -370,6 +377,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("first live write")],
             })
             .await
@@ -392,6 +400,7 @@ mod tests {
         let err = store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("write after shutdown")],
             })
             .await
@@ -423,6 +432,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("raw append")],
             })
             .await
@@ -436,6 +446,54 @@ mod tests {
                 .expect("sqlite metadata read"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_append_id_does_not_duplicate_live_history() {
+        let home = TempDir::new().expect("temp dir");
+        let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let thread_id = ThreadId::default();
+        store
+            .create_thread(create_thread_params(thread_id))
+            .await
+            .expect("create live thread");
+        let append = AppendThreadItemsParams {
+            thread_id,
+            append_id: uuid::Uuid::now_v7(),
+            items: vec![user_message_item("append exactly once")],
+        };
+        store
+            .append_items(append.clone())
+            .await
+            .expect("append live item");
+        let rollout_path = store
+            .live_rollout_path(thread_id)
+            .await
+            .expect("load rollout path");
+        let expected = RolloutRecorder::load_rollout_items(rollout_path.as_path())
+            .await
+            .expect("load history after first append");
+
+        store
+            .append_items(append.clone())
+            .await
+            .expect("retry live item append");
+        let actual = RolloutRecorder::load_rollout_items(rollout_path.as_path())
+            .await
+            .expect("load history after retry");
+        assert_eq!(
+            serde_json::to_value(actual).expect("serialize actual history"),
+            serde_json::to_value(expected).expect("serialize expected history")
+        );
+
+        let conflict = store
+            .append_items(AppendThreadItemsParams {
+                items: vec![user_message_item("different append")],
+                ..append
+            })
+            .await
+            .expect_err("same append id with different items should conflict");
+        assert!(matches!(conflict, ThreadStoreError::Conflict { .. }));
     }
 
     #[tokio::test]
@@ -838,6 +896,7 @@ mod tests {
         let err = store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("write after discard")],
             })
             .await
@@ -861,6 +920,7 @@ mod tests {
         first_store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("before resume")],
             })
             .await
@@ -896,6 +956,7 @@ mod tests {
         resumed_store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("after resume")],
             })
             .await
@@ -1007,6 +1068,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("external history item")],
             })
             .await
@@ -1093,6 +1155,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("archived live history item")],
             })
             .await
@@ -1151,6 +1214,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![user_message_item("path read")],
             })
             .await
@@ -1288,6 +1352,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
+                append_id: uuid::Uuid::now_v7(),
                 items: vec![
                     user_message_item("legacy event should not persist"),
                     paginated_item,

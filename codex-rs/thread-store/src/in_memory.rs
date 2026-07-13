@@ -17,6 +17,7 @@ use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_rollout::persisted_rollout_items;
+use uuid::Uuid;
 
 use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
@@ -38,6 +39,7 @@ use crate::ThreadStoreFuture;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;
 use crate::error::reject_paginated_history_mode;
+use crate::types::append_items_match;
 use crate::types::canonical_history_mode_from_rollout_items;
 
 static IN_MEMORY_THREAD_STORES: OnceLock<Mutex<HashMap<String, Arc<InMemoryThreadStore>>>> =
@@ -57,7 +59,9 @@ mod tests {
     use crate::ThreadPersistenceMetadata;
     use crate::ThreadSortKey;
     use codex_protocol::models::BaseInstructions;
+    use codex_protocol::protocol::EventMsg;
     use codex_protocol::protocol::SessionSource;
+    use codex_protocol::protocol::TurnStartedEvent;
 
     #[tokio::test]
     async fn default_turn_pagination_methods_return_unsupported() {
@@ -309,6 +313,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn repeated_append_id_does_not_duplicate_history() {
+        let store = InMemoryThreadStore::default();
+        let thread_id = ThreadId::default();
+        store
+            .create_thread(create_thread_params(thread_id, ThreadHistoryMode::Legacy))
+            .await
+            .expect("create thread");
+        let append = AppendThreadItemsParams {
+            thread_id,
+            append_id: uuid::Uuid::now_v7(),
+            items: vec![RolloutItem::EventMsg(EventMsg::TurnStarted(
+                TurnStartedEvent {
+                    turn_id: "turn-1".to_string(),
+                    trace_id: None,
+                    started_at: None,
+                    model_context_window: None,
+                    collaboration_mode_kind: Default::default(),
+                },
+            ))],
+        };
+        store
+            .append_items(append.clone())
+            .await
+            .expect("append history");
+        let expected = store
+            .load_history(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("load history after first append");
+
+        store
+            .append_items(append.clone())
+            .await
+            .expect("retry append history");
+        let actual = store
+            .load_history(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("load history after retry");
+        assert_eq!(
+            serde_json::to_value(actual.items).expect("serialize actual history"),
+            serde_json::to_value(expected.items).expect("serialize expected history")
+        );
+
+        let conflict = store
+            .append_items(AppendThreadItemsParams {
+                items: vec![RolloutItem::EventMsg(EventMsg::TurnStarted(
+                    TurnStartedEvent {
+                        turn_id: "turn-2".to_string(),
+                        trace_id: None,
+                        started_at: None,
+                        model_context_window: None,
+                        collaboration_mode_kind: Default::default(),
+                    },
+                ))],
+                ..append
+            })
+            .await
+            .expect_err("same append id with different items should conflict");
+        assert!(matches!(conflict, ThreadStoreError::Conflict { .. }));
+    }
+
     fn create_thread_params(
         thread_id: ThreadId,
         history_mode: ThreadHistoryMode,
@@ -394,6 +465,7 @@ struct InMemoryThreadStoreState {
     created_threads: HashMap<ThreadId, CreateThreadParams>,
     histories: HashMap<ThreadId, Vec<RolloutItem>>,
     metadata_updates: HashMap<ThreadId, ThreadMetadataPatch>,
+    append_requests: HashMap<(ThreadId, Uuid), Vec<RolloutItem>>,
     names: HashMap<ThreadId, Option<String>>,
     rollout_paths: HashMap<PathBuf, ThreadId>,
 }
@@ -482,12 +554,22 @@ impl InMemoryThreadStore {
     }
 
     async fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreResult<()> {
-        if params.items.is_empty() {
-            return Ok(());
-        }
         let mut state = self.state.lock().await;
+        let append_key = (params.thread_id, params.append_id);
+        if let Some(previous_items) = state.append_requests.get(&append_key) {
+            if append_items_match(previous_items, params.items.as_slice())? {
+                return Ok(());
+            }
+            return Err(ThreadStoreError::Conflict {
+                message: format!(
+                    "append id {} was already used for different items in thread {}",
+                    params.append_id, params.thread_id
+                ),
+            });
+        }
         let history_mode = history_mode_from_state(&state, params.thread_id);
         let persisted_items = persisted_rollout_items(params.items.as_slice(), history_mode);
+        state.append_requests.insert(append_key, params.items);
         if persisted_items.is_empty() {
             return Ok(());
         }
@@ -594,6 +676,9 @@ impl InMemoryThreadStore {
         state.created_threads.remove(&params.thread_id);
         state.names.remove(&params.thread_id);
         state.metadata_updates.remove(&params.thread_id);
+        state
+            .append_requests
+            .retain(|(thread_id, _), _| *thread_id != params.thread_id);
         state
             .rollout_paths
             .retain(|_, thread_id| *thread_id != params.thread_id);

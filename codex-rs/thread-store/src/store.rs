@@ -52,6 +52,9 @@ pub trait ThreadStore: Any + Send + Sync {
     ///
     /// Implementations should apply the shared rollout persistence policy before writing durable
     /// replay history and before updating any implementation-owned projections.
+    /// `params.append_id` identifies one logical append: callers must reuse it when retrying an
+    /// uncertain result, and implementations should avoid duplicating a previously accepted
+    /// append with the same id.
     fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()>;
 
     /// Materializes the thread if persistence is lazy, then persists all queued items.

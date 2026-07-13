@@ -23,6 +23,10 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use uuid::Uuid;
+
+use crate::error::ThreadStoreError;
+use crate::error::ThreadStoreResult;
 
 mod optional_option {
     use super::*;
@@ -134,11 +138,31 @@ pub(crate) fn canonical_history_mode_from_rollout_items(
 pub struct AppendThreadItemsParams {
     /// Thread id to append to.
     pub thread_id: ThreadId,
+    /// Stable identity for one logical append request.
+    ///
+    /// Callers must reuse this value when retrying the same append after an
+    /// uncertain result. Reusing an append id for different items is invalid.
+    pub append_id: Uuid,
     /// Raw rollout items to append in order.
     ///
     /// Store implementations are responsible for applying the shared rollout persistence policy
     /// before writing durable replay history or any implementation-owned projections.
     pub items: Vec<RolloutItem>,
+}
+
+pub(crate) fn append_items_match(
+    existing_items: &[RolloutItem],
+    requested_items: &[RolloutItem],
+) -> ThreadStoreResult<bool> {
+    let existing_items =
+        serde_json::to_vec(existing_items).map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to serialize existing append items for comparison: {err}"),
+        })?;
+    let requested_items =
+        serde_json::to_vec(requested_items).map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to serialize requested append items for comparison: {err}"),
+        })?;
+    Ok(existing_items == requested_items)
 }
 
 /// Parameters for loading persisted history for resume, fork, rollback, and memory jobs.
