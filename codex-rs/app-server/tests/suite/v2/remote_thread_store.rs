@@ -33,6 +33,7 @@ use codex_app_server_protocol::ThreadDeleteResponse;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadListResponse;
 use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
@@ -197,7 +198,7 @@ async fn thread_delete_with_non_local_thread_store_does_not_create_local_persist
 }
 
 #[tokio::test]
-async fn cold_thread_resume_reuses_non_local_history_probe() -> Result<()> {
+async fn cold_thread_resume_uses_non_local_history_without_rollout_path() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     let store_id = Uuid::new_v4().to_string();
@@ -257,19 +258,23 @@ async fn cold_thread_resume_reuses_non_local_history_probe() -> Result<()> {
     .await??;
     client.shutdown().await?;
 
+    let thread_id = thread.id.clone();
     let client = start_in_process_client(config, loader_overrides).await?;
     let reads_before_resume = thread_store.calls().await.read_thread_with_history;
-    // The in-memory store is pathless, so resume currently fails later while
-    // assembling the response. The history-bearing probe must still be reused.
-    let _resume_result = client
+    let resume_result = client
         .request(ClientRequest::ThreadResume {
             request_id: RequestId::Integer(3),
             params: ThreadResumeParams {
-                thread_id: thread.id.clone(),
+                thread_id: thread_id.clone(),
                 ..Default::default()
             },
         })
         .await?;
+    let response = resume_result.expect("thread/resume should succeed for a pathless store");
+    let ThreadResumeResponse { thread, .. } = serde_json::from_value(response)?;
+    assert_eq!(thread.id, thread_id);
+    assert_eq!(thread.path, None);
+    assert_eq!(thread.turns.len(), 1);
 
     assert_eq!(
         thread_store.calls().await.read_thread_with_history,
