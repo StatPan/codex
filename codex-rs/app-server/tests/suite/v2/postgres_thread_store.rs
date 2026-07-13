@@ -93,6 +93,8 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
         assert_eq!(thread.id, thread_id);
         assert_eq!(thread.turns.len(), 2, "both turns must survive restart");
 
+        complete_turn(&mut second, &thread_id, "turn after process restart").await?;
+
         let fork_id = second
             .send_thread_fork_request(ThreadForkParams {
                 thread_id: thread_id.clone(),
@@ -113,12 +115,12 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
             forked_thread.forked_from_id.as_deref(),
             Some(thread_id.as_str())
         );
-        assert_eq!(forked_thread.turns.len(), 2);
+        assert_eq!(forked_thread.turns.len(), 3);
 
         let rollback_id = second
             .send_thread_rollback_request(ThreadRollbackParams {
                 thread_id: thread_id.clone(),
-                num_turns: 1,
+                num_turns: 2,
             })
             .await?;
         let rollback: JSONRPCResponse = timeout(
