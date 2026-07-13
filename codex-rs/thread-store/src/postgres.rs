@@ -1,8 +1,12 @@
 use chrono::Utc;
+use codex_app_server_protocol::ThreadHistoryBuilder;
+use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnStatus;
 use codex_git_utils::GitSha;
 use codex_protocol::ThreadId;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::ThreadMemoryMode;
@@ -18,7 +22,10 @@ use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
 use crate::CreateThreadParams;
 use crate::DeleteThreadParams;
+use crate::ItemPage;
+use crate::ListItemsParams;
 use crate::ListThreadsParams;
+use crate::ListTurnsParams;
 use crate::LoadThreadHistoryParams;
 use crate::ReadThreadByRolloutPathParams;
 use crate::ReadThreadParams;
@@ -26,6 +33,11 @@ use crate::ResumeThreadParams;
 use crate::SortDirection;
 use crate::StoredThread;
 use crate::StoredThreadHistory;
+use crate::StoredThreadItem;
+use crate::StoredTurn;
+use crate::StoredTurnError;
+use crate::StoredTurnItemsView;
+use crate::StoredTurnStatus;
 use crate::ThreadMetadataPatch;
 use crate::ThreadPage;
 use crate::ThreadRelationFilter;
@@ -34,6 +46,7 @@ use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreFuture;
 use crate::ThreadStoreResult;
+use crate::TurnPage;
 use crate::UpdateThreadMetadataParams;
 use crate::error::reject_paginated_history_mode;
 use crate::types::append_items_match;
@@ -113,7 +126,8 @@ impl PostgresThreadStore {
         let memory_mode = memory_mode_as_str(params.metadata.memory_mode);
         let thread = stored_thread_from_create(params);
         let result = sqlx::query(
-            "INSERT INTO codex_thread_store_threads (thread_id, thread, memory_mode) VALUES ($1, $2, $3)",
+            "INSERT INTO codex_thread_store_threads \
+             (thread_id, thread, memory_mode, raw_history_complete) VALUES ($1, $2, $3, TRUE)",
         )
         .bind(thread_id.to_string())
         .bind(Json(thread))
@@ -172,6 +186,36 @@ impl PostgresThreadStore {
         .execute(&mut *transaction)
         .await
         .map_err(|_| postgres_error("record append request"))?;
+
+        if !params.items.is_empty() {
+            // The thread row was locked with FOR UPDATE before idempotency was
+            // checked, so concurrent appends for this thread cannot allocate
+            // the same ordinal or reorder raw/canonical history.
+            let next_ordinal = sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(MAX(raw_ordinal) + 1, 0) \
+                 FROM codex_thread_store_raw_items WHERE thread_id = $1",
+            )
+            .bind(thread_id.to_string())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| postgres_error("allocate raw item ordinals"))?;
+            let mut query = QueryBuilder::<Postgres>::new(
+                "INSERT INTO codex_thread_store_raw_items \
+                 (thread_id, raw_ordinal, append_id, append_item_ordinal, item) ",
+            );
+            query.push_values(params.items.iter().enumerate(), |mut row, (index, item)| {
+                row.push_bind(thread_id.to_string())
+                    .push_bind(next_ordinal + i64::try_from(index).unwrap_or(i64::MAX))
+                    .push_bind(params.append_id)
+                    .push_bind(i32::try_from(index).unwrap_or(i32::MAX))
+                    .push_bind(Json(item));
+            });
+            query
+                .build()
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| postgres_error("append raw items"))?;
+        }
 
         let persisted_items = persisted_rollout_items(params.items.as_slice(), thread.history_mode);
         if !persisted_items.is_empty() {
@@ -297,6 +341,60 @@ impl PostgresThreadStore {
         })
     }
 
+    async fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreResult<TurnPage> {
+        validate_page_size(params.page_size, "turn")?;
+        let history = self
+            .load_history_for_projection(params.thread_id, params.include_archived)
+            .await?;
+        let mut turns = project_turns(history.as_slice())?;
+        if matches!(params.sort_direction, SortDirection::Desc) {
+            turns.reverse();
+        }
+        let offset = parse_cursor(params.cursor.as_deref())?;
+        let total = turns.len();
+        let page = turns
+            .into_iter()
+            .skip(offset)
+            .take(params.page_size)
+            .map(|turn| stored_turn_from_projected(turn, params.items_view))
+            .collect::<ThreadStoreResult<Vec<_>>>()?;
+        let next_offset = offset.saturating_add(page.len());
+        Ok(TurnPage {
+            turns: page,
+            next_cursor: (next_offset < total).then(|| next_offset.to_string()),
+            backwards_cursor: (offset > 0)
+                .then(|| offset.saturating_sub(params.page_size).to_string()),
+        })
+    }
+
+    async fn list_items(&self, params: ListItemsParams) -> ThreadStoreResult<ItemPage> {
+        validate_page_size(params.page_size, "item")?;
+        let history = self
+            .load_history_for_projection(params.thread_id, params.include_archived)
+            .await?;
+        let mut items = project_thread_items(history.as_slice())?;
+        if let Some(turn_id) = params.turn_id.as_deref() {
+            items.retain(|item| item.turn_id.as_deref() == Some(turn_id));
+        }
+        if matches!(params.sort_direction, SortDirection::Desc) {
+            items.reverse();
+        }
+        let offset = parse_cursor(params.cursor.as_deref())?;
+        let total = items.len();
+        let page = items
+            .into_iter()
+            .skip(offset)
+            .take(params.page_size)
+            .collect::<Vec<_>>();
+        let next_offset = offset.saturating_add(page.len());
+        Ok(ItemPage {
+            items: page,
+            next_cursor: (next_offset < total).then(|| next_offset.to_string()),
+            backwards_cursor: (offset > 0)
+                .then(|| offset.saturating_sub(params.page_size).to_string()),
+        })
+    }
+
     async fn update_thread_metadata(
         &self,
         params: UpdateThreadMetadataParams,
@@ -386,6 +484,46 @@ impl PostgresThreadStore {
         Ok(thread)
     }
 
+    /// Reads raw append history when it is complete. Threads created before the
+    /// raw log migration retain the canonical replay history because transient
+    /// events omitted from that history cannot be recovered accurately.
+    async fn load_history_for_projection(
+        &self,
+        thread_id: ThreadId,
+        include_archived: bool,
+    ) -> ThreadStoreResult<Vec<RolloutItem>> {
+        let thread = self.load_thread(thread_id, include_archived).await?;
+        reject_paginated_history_mode(thread.history_mode)?;
+        let pool = self.pool().await?;
+        let raw_history_complete = sqlx::query_scalar::<_, bool>(
+            "SELECT raw_history_complete FROM codex_thread_store_threads WHERE thread_id = $1",
+        )
+        .bind(thread_id.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(|_| postgres_error("read raw history status"))?;
+        let items = if raw_history_complete {
+            sqlx::query_scalar::<_, Json<RolloutItem>>(
+                "SELECT item FROM codex_thread_store_raw_items \
+                 WHERE thread_id = $1 ORDER BY raw_ordinal ASC",
+            )
+            .bind(thread_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map_err(|_| postgres_error("load raw projection history"))?
+        } else {
+            sqlx::query_scalar::<_, Json<RolloutItem>>(
+                "SELECT item FROM codex_thread_store_items \
+                 WHERE thread_id = $1 ORDER BY ordinal ASC",
+            )
+            .bind(thread_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map_err(|_| postgres_error("load canonical projection history"))?
+        };
+        Ok(items.into_iter().map(|item| item.0).collect())
+    }
+
     async fn require_thread(&self, thread_id: ThreadId) -> ThreadStoreResult<()> {
         self.load_thread(thread_id, /*include_archived*/ true)
             .await
@@ -450,6 +588,14 @@ impl ThreadStore for PostgresThreadStore {
 
     fn list_threads(&self, params: ListThreadsParams) -> ThreadStoreFuture<'_, ThreadPage> {
         Box::pin(PostgresThreadStore::list_threads(self, params))
+    }
+
+    fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreFuture<'_, TurnPage> {
+        Box::pin(PostgresThreadStore::list_turns(self, params))
+    }
+
+    fn list_items(&self, params: ListItemsParams) -> ThreadStoreFuture<'_, ItemPage> {
+        Box::pin(PostgresThreadStore::list_items(self, params))
     }
 
     fn update_thread_metadata(
@@ -678,6 +824,165 @@ fn parse_cursor(cursor: Option<&str>) -> ThreadStoreResult<usize> {
                 message: "invalid PostgreSQL thread cursor".to_string(),
             }),
     }
+}
+
+struct ProjectedTurn {
+    turn: Turn,
+    raw_items: Vec<RolloutItem>,
+}
+
+fn project_turns(history: &[RolloutItem]) -> ThreadStoreResult<Vec<ProjectedTurn>> {
+    let mut builder = ThreadHistoryBuilder::new();
+    for item in history {
+        builder.handle_rollout_item(item);
+    }
+    let turns = builder.finish();
+
+    // Explicit turn boundaries are the durable association between a raw event
+    // and its turn. Older canonical history can lack those boundaries, in which
+    // case the materialized turn still remains available but its raw item list
+    // is intentionally empty rather than guessed.
+    let mut raw_items_by_turn = std::collections::HashMap::<String, Vec<RolloutItem>>::new();
+    let mut active_turn_id = None;
+    for item in history {
+        if let RolloutItem::EventMsg(EventMsg::TurnStarted(event)) = item {
+            active_turn_id = Some(event.turn_id.clone());
+        }
+        if let Some(turn_id) = active_turn_id.as_ref() {
+            raw_items_by_turn
+                .entry(turn_id.clone())
+                .or_default()
+                .push(item.clone());
+        }
+        match item {
+            RolloutItem::EventMsg(EventMsg::TurnComplete(event))
+                if active_turn_id.as_deref() == Some(event.turn_id.as_str()) =>
+            {
+                active_turn_id = None;
+            }
+            RolloutItem::EventMsg(EventMsg::TurnAborted(event))
+                if event
+                    .turn_id
+                    .as_deref()
+                    .is_none_or(|turn_id| active_turn_id.as_deref() == Some(turn_id)) =>
+            {
+                active_turn_id = None;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(turns
+        .into_iter()
+        .map(|turn| {
+            let raw_items = raw_items_by_turn
+                .remove(turn.id.as_str())
+                .unwrap_or_default();
+            ProjectedTurn { turn, raw_items }
+        })
+        .collect())
+}
+
+fn stored_turn_from_projected(
+    projected: ProjectedTurn,
+    items_view: StoredTurnItemsView,
+) -> ThreadStoreResult<StoredTurn> {
+    let items = match items_view {
+        StoredTurnItemsView::NotLoaded => Vec::new(),
+        StoredTurnItemsView::Full => projected.raw_items,
+        StoredTurnItemsView::Summary => summarize_raw_turn_items(projected.raw_items.as_slice()),
+    };
+    let turn = projected.turn;
+    let metadata_json = serde_json::to_vec(&turn).map_err(|err| ThreadStoreError::Internal {
+        message: format!("failed to serialize projected turn metadata: {err}"),
+    })?;
+    Ok(StoredTurn {
+        turn_id: turn.id,
+        items,
+        metadata_json: Some(metadata_json),
+        turn_created_at_ms: turn
+            .started_at
+            .map(|started_at| started_at.saturating_mul(1_000)),
+        items_view,
+        status: stored_turn_status(&turn.status),
+        error: turn.error.map(|error| StoredTurnError {
+            message: error.message,
+            additional_details: error.additional_details,
+        }),
+        started_at: turn.started_at,
+        completed_at: turn.completed_at,
+        duration_ms: turn.duration_ms,
+    })
+}
+
+fn summarize_raw_turn_items(items: &[RolloutItem]) -> Vec<RolloutItem> {
+    let first_user_message = items
+        .iter()
+        .find(|item| matches!(item, RolloutItem::EventMsg(EventMsg::UserMessage(_))))
+        .cloned();
+    let final_agent_message = items
+        .iter()
+        .rev()
+        .find(|item| matches!(item, RolloutItem::EventMsg(EventMsg::AgentMessage(_))))
+        .cloned();
+    match (first_user_message, final_agent_message) {
+        (Some(user_message), Some(agent_message)) => vec![user_message, agent_message],
+        (Some(user_message), None) => vec![user_message],
+        (None, Some(agent_message)) => vec![agent_message],
+        (None, None) => Vec::new(),
+    }
+}
+
+fn project_thread_items(history: &[RolloutItem]) -> ThreadStoreResult<Vec<StoredThreadItem>> {
+    let turns = project_turns(history)?;
+    turns
+        .into_iter()
+        .flat_map(|projected| {
+            let item_created_at_ms = projected
+                .turn
+                .started_at
+                .map(|started_at| started_at.saturating_mul(1_000))
+                .unwrap_or_default();
+            let turn_id = projected.turn.id;
+            projected
+                .turn
+                .items
+                .into_iter()
+                .map(move |item| (turn_id.clone(), item_created_at_ms, item))
+        })
+        .enumerate()
+        .map(|(ordinal, (turn_id, item_created_at_ms, item))| {
+            serde_json::to_vec(&item)
+                .map(|materialized_thread_item_json| StoredThreadItem {
+                    turn_id: Some(turn_id),
+                    item_key: item.id().to_string(),
+                    item_ordinal: u64::try_from(ordinal).unwrap_or(u64::MAX),
+                    item_created_at_ms,
+                    materialized_thread_item_json,
+                })
+                .map_err(|err| ThreadStoreError::Internal {
+                    message: format!("failed to serialize projected thread item: {err}"),
+                })
+        })
+        .collect()
+}
+
+fn stored_turn_status(status: &TurnStatus) -> StoredTurnStatus {
+    match status {
+        TurnStatus::Completed => StoredTurnStatus::Completed,
+        TurnStatus::Interrupted => StoredTurnStatus::Interrupted,
+        TurnStatus::Failed => StoredTurnStatus::Failed,
+        TurnStatus::InProgress => StoredTurnStatus::InProgress,
+    }
+}
+
+fn validate_page_size(page_size: usize, resource: &str) -> ThreadStoreResult<()> {
+    if page_size == 0 {
+        return Err(ThreadStoreError::InvalidRequest {
+            message: format!("{resource} page size must be greater than zero"),
+        });
+    }
+    Ok(())
 }
 
 fn matches_search_term(thread: &StoredThread, search_term: Option<&str>) -> bool {

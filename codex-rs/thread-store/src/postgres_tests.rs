@@ -1,11 +1,15 @@
 use codex_protocol::ThreadId;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::protocol::AgentMessageEvent;
+use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
+use codex_protocol::protocol::UserMessageEvent;
 use pretty_assertions::assert_eq;
 use uuid::Uuid;
 
@@ -13,12 +17,16 @@ use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
 use crate::CreateThreadParams;
 use crate::DeleteThreadParams;
+use crate::ListItemsParams;
 use crate::ListThreadsParams;
+use crate::ListTurnsParams;
 use crate::LoadThreadHistoryParams;
 use crate::PostgresThreadStore;
 use crate::PostgresThreadStoreConfig;
 use crate::ReadThreadParams;
 use crate::SortDirection;
+use crate::StoredTurnItemsView;
+use crate::StoredTurnStatus;
 use crate::ThreadMetadataPatch;
 use crate::ThreadPersistenceMetadata;
 use crate::ThreadSortKey;
@@ -198,6 +206,131 @@ async fn postgres_rejects_zero_max_connections_before_connecting() {
     assert!(err.to_string().contains("max_connections"));
 }
 
+#[tokio::test]
+async fn postgres_projects_raw_history_for_list_apis_and_falls_back_when_incomplete() {
+    let Ok(database_url) = std::env::var("CODEX_POSTGRES_THREAD_STORE_URL") else {
+        eprintln!(
+            "skipping PostgreSQL thread-store test: CODEX_POSTGRES_THREAD_STORE_URL is unset"
+        );
+        return;
+    };
+    let store = PostgresThreadStore::new(PostgresThreadStoreConfig {
+        database_url: database_url.clone(),
+        max_connections: 2,
+    });
+    let thread_id = ThreadId::default();
+    store
+        .create_thread(create_params(thread_id))
+        .await
+        .expect("create PostgreSQL thread");
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            append_id: Uuid::now_v7(),
+            items: vec![
+                turn_started("turn-raw"),
+                user_message("hello"),
+                agent_message("hello back"),
+                RolloutItem::EventMsg(EventMsg::Error(ErrorEvent {
+                    message: "transient failure recorded in raw history".to_string(),
+                    codex_error_info: None,
+                })),
+                turn_complete("turn-raw"),
+            ],
+        })
+        .await
+        .expect("append raw-history test events");
+
+    let turns = store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::Full,
+        })
+        .await
+        .expect("list raw projected turns");
+    assert_eq!(turns.turns.len(), 1);
+    assert_eq!(turns.turns[0].turn_id, "turn-raw");
+    assert_eq!(turns.turns[0].status, StoredTurnStatus::Failed);
+    assert_eq!(turns.turns[0].items.len(), 5);
+
+    let items = store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: Some("turn-raw".to_string()),
+            include_archived: false,
+            cursor: None,
+            page_size: 1,
+            sort_direction: SortDirection::Asc,
+        })
+        .await
+        .expect("list first raw projected item page");
+    assert_eq!(items.items.len(), 1);
+    assert_eq!(items.items[0].turn_id.as_deref(), Some("turn-raw"));
+    assert_eq!(items.next_cursor.as_deref(), Some("1"));
+    assert_eq!(items.backwards_cursor, None);
+
+    let next_items = store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: Some("turn-raw".to_string()),
+            include_archived: false,
+            cursor: items.next_cursor,
+            page_size: 1,
+            sort_direction: SortDirection::Asc,
+        })
+        .await
+        .expect("list next raw projected item page");
+    assert_eq!(next_items.items.len(), 1);
+    assert_eq!(next_items.backwards_cursor.as_deref(), Some("0"));
+
+    let pool = sqlx::PgPool::connect(database_url.as_str())
+        .await
+        .expect("connect to mark history incomplete");
+    sqlx::query(
+        "UPDATE codex_thread_store_threads SET raw_history_complete = FALSE WHERE thread_id = $1",
+    )
+    .bind(thread_id.to_string())
+    .execute(&pool)
+    .await
+    .expect("mark raw history incomplete");
+
+    let fallback_turns = store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::NotLoaded,
+        })
+        .await
+        .expect("list canonical fallback turns");
+    assert_eq!(fallback_turns.turns.len(), 1);
+    assert_eq!(fallback_turns.turns[0].status, StoredTurnStatus::Completed);
+
+    let fallback_items = store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: Some("turn-raw".to_string()),
+            include_archived: false,
+            cursor: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+        })
+        .await
+        .expect("list canonical fallback items");
+    assert_eq!(fallback_items.items.len(), 2);
+
+    store
+        .delete_thread(DeleteThreadParams { thread_id })
+        .await
+        .expect("delete PostgreSQL thread");
+}
+
 fn create_params(thread_id: ThreadId) -> CreateThreadParams {
     CreateThreadParams {
         session_id: thread_id.into(),
@@ -229,5 +362,32 @@ fn turn_started(turn_id: &str) -> RolloutItem {
         started_at: None,
         model_context_window: None,
         collaboration_mode_kind: Default::default(),
+    }))
+}
+
+fn turn_complete(turn_id: &str) -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+        turn_id: turn_id.to_string(),
+        last_agent_message: None,
+        error: None,
+        started_at: Some(1_700_000_000),
+        completed_at: Some(1_700_000_001),
+        duration_ms: Some(1_000),
+        time_to_first_token_ms: None,
+    }))
+}
+
+fn user_message(message: &str) -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+        message: message.to_string(),
+        ..Default::default()
+    }))
+}
+
+fn agent_message(message: &str) -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+        message: message.to_string(),
+        phase: None,
+        memory_citation: None,
     }))
 }
