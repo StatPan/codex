@@ -66,6 +66,8 @@ use codex_rollout::state_db::StateDbHandle;
 use codex_thread_store::InMemoryThreadStore;
 use codex_thread_store::LocalThreadStore;
 use codex_thread_store::LocalThreadStoreConfig;
+use codex_thread_store::PostgresThreadStore;
+use codex_thread_store::PostgresThreadStoreConfig;
 use codex_thread_store::ReadThreadByRolloutPathParams;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::StoredThread;
@@ -288,6 +290,13 @@ pub fn thread_store_from_config(
             ))
         }
         ThreadStoreConfig::InMemory { id } => InMemoryThreadStore::for_id(id),
+        ThreadStoreConfig::Postgres {
+            database_url,
+            max_connections,
+        } => Arc::new(PostgresThreadStore::new(PostgresThreadStoreConfig {
+            database_url: database_url.clone(),
+            max_connections: *max_connections,
+        })),
     }
 }
 

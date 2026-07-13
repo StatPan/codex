@@ -2910,6 +2910,31 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "database_url": {
+              "description": "PostgreSQL connection URL. This value may contain credentials and is redacted from debug output.",
+              "type": "string"
+            },
+            "max_connections": {
+              "description": "Maximum number of connections held by the store pool.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "postgres"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "database_url",
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },

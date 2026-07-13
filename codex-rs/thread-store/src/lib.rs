@@ -8,9 +8,14 @@ mod error;
 mod in_memory;
 mod live_thread;
 mod local;
+mod postgres;
 mod store;
 mod thread_metadata_sync;
 mod types;
+
+#[cfg(test)]
+#[path = "postgres_tests.rs"]
+mod postgres_tests;
 
 pub use error::ThreadStoreError;
 pub use error::ThreadStoreResult;
@@ -20,6 +25,8 @@ pub use live_thread::LiveThread;
 pub use live_thread::LiveThreadInitGuard;
 pub use local::LocalThreadStore;
 pub use local::LocalThreadStoreConfig;
+pub use postgres::PostgresThreadStore;
+pub use postgres::PostgresThreadStoreConfig;
 pub use store::ThreadStore;
 pub use store::ThreadStoreFuture;
 pub use types::AppendThreadItemsParams;

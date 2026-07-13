@@ -38,6 +38,23 @@ use wiremock::MockServer;
 
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
+#[tokio::test]
+async fn thread_store_factory_constructs_postgres_store_without_connecting() {
+    let mut config = test_config().await;
+    config.experimental_thread_store = ThreadStoreConfig::Postgres {
+        database_url: "postgres://user:password@localhost/codex".to_string(),
+        max_connections: 3,
+    };
+
+    let thread_store = thread_store_from_config(&config, /*state_db*/ None);
+    assert!(
+        thread_store
+            .as_any()
+            .is::<codex_thread_store::PostgresThreadStore>()
+    );
+    assert!(!format!("{:?}", config.experimental_thread_store).contains("password"));
+}
+
 struct FakeAgentGraphStore {
     root_thread_id: ThreadId,
     descendant_thread_ids: Vec<ThreadId>,

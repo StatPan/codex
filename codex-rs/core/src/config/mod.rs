@@ -601,13 +601,35 @@ fn build_network_proxy_spec(
 }
 
 /// Configured thread persistence backend.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub enum ThreadStoreConfig {
     /// Persist threads locally using rollout JSONL files and sqlite metadata.
     #[default]
     Local,
     /// In-memory thread store for test and debug configurations.
     InMemory { id: String },
+    /// PostgreSQL-backed thread store. The URL is redacted from debug output.
+    Postgres {
+        database_url: String,
+        max_connections: u32,
+    },
+}
+
+impl std::fmt::Debug for ThreadStoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local => f.debug_tuple("Local").finish(),
+            Self::InMemory { id } => f.debug_struct("InMemory").field("id", id).finish(),
+            Self::Postgres {
+                database_url: _,
+                max_connections,
+            } => f
+                .debug_struct("Postgres")
+                .field("database_url", &"<redacted>")
+                .field("max_connections", max_connections)
+                .finish(),
+        }
+    }
 }
 
 /// Application configuration loaded from disk and merged with overrides.
@@ -2254,6 +2276,13 @@ fn thread_store_config(thread_store: Option<ThreadStoreToml>) -> ThreadStoreConf
     match thread_store {
         Some(ThreadStoreToml::Local {}) => ThreadStoreConfig::Local,
         Some(ThreadStoreToml::InMemory { id }) => ThreadStoreConfig::InMemory { id },
+        Some(ThreadStoreToml::Postgres {
+            database_url,
+            max_connections,
+        }) => ThreadStoreConfig::Postgres {
+            database_url,
+            max_connections: max_connections.unwrap_or(5),
+        },
         None => ThreadStoreConfig::Local,
     }
 }

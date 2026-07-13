@@ -547,7 +547,7 @@ pub struct DebugConfigLockToml {
     pub save_fields_resolved_from_model_catalog: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadStoreToml {
     Local {},
@@ -555,6 +555,30 @@ pub enum ThreadStoreToml {
     InMemory {
         id: String,
     },
+    Postgres {
+        /// PostgreSQL connection URL. This value may contain credentials and is redacted from
+        /// debug output.
+        database_url: String,
+        /// Maximum number of connections held by the store pool.
+        max_connections: Option<u32>,
+    },
+}
+
+impl std::fmt::Debug for ThreadStoreToml {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local {} => f.debug_struct("Local").finish(),
+            Self::InMemory { id } => f.debug_struct("InMemory").field("id", id).finish(),
+            Self::Postgres {
+                database_url: _,
+                max_connections,
+            } => f
+                .debug_struct("Postgres")
+                .field("database_url", &"<redacted>")
+                .field("max_connections", max_connections)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
@@ -1014,5 +1038,27 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("TOML list of strings"));
         assert!(message.contains("comma-separated strings are not supported"));
+    }
+
+    #[test]
+    fn postgres_thread_store_parses_and_redacts_connection_url() {
+        let config: ConfigToml = toml::from_str(
+            r#"
+[experimental_thread_store]
+type = "postgres"
+database_url = "postgres://user:password@localhost/codex"
+max_connections = 7
+"#,
+        )
+        .expect("PostgreSQL thread store should deserialize");
+
+        assert_eq!(
+            config.experimental_thread_store,
+            Some(ThreadStoreToml::Postgres {
+                database_url: "postgres://user:password@localhost/codex".to_string(),
+                max_connections: Some(7),
+            })
+        );
+        assert!(!format!("{:?}", config.experimental_thread_store).contains("password"));
     }
 }
