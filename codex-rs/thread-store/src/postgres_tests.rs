@@ -260,7 +260,7 @@ async fn postgres_projects_raw_history_for_list_apis_and_falls_back_when_incompl
     let items = store
         .list_items(ListItemsParams {
             thread_id,
-            turn_id: Some("turn-raw".to_string()),
+            turn_id: None,
             include_archived: false,
             cursor: None,
             page_size: 1,
@@ -270,22 +270,74 @@ async fn postgres_projects_raw_history_for_list_apis_and_falls_back_when_incompl
         .expect("list first raw projected item page");
     assert_eq!(items.items.len(), 1);
     assert_eq!(items.items[0].turn_id.as_deref(), Some("turn-raw"));
-    assert_eq!(items.next_cursor.as_deref(), Some("1"));
     assert_eq!(items.backwards_cursor, None);
+    let next_cursor = items.next_cursor.clone().expect("next cursor");
+    let cursor: serde_json::Value =
+        serde_json::from_str(next_cursor.as_str()).expect("projection cursor JSON");
+    assert_eq!(cursor["source"], "raw");
+    assert_eq!(cursor["highWatermark"], 4);
+    assert_eq!(cursor["sortDirection"], "Asc");
+    assert!(cursor["turnId"].is_null());
+
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            append_id: Uuid::now_v7(),
+            items: vec![
+                turn_started("turn-appended-after-cursor"),
+                user_message("later user message"),
+                agent_message("later agent message"),
+                turn_complete("turn-appended-after-cursor"),
+            ],
+        })
+        .await
+        .expect("append items after the first page");
 
     let next_items = store
         .list_items(ListItemsParams {
             thread_id,
-            turn_id: Some("turn-raw".to_string()),
+            turn_id: None,
             include_archived: false,
-            cursor: items.next_cursor,
+            cursor: Some(next_cursor.clone()),
             page_size: 1,
             sort_direction: SortDirection::Asc,
         })
         .await
         .expect("list next raw projected item page");
     assert_eq!(next_items.items.len(), 1);
-    assert_eq!(next_items.backwards_cursor.as_deref(), Some("0"));
+    assert_eq!(next_items.items[0].item_key, "item-2");
+    assert_eq!(next_items.next_cursor, None);
+    let backwards_cursor = next_items.backwards_cursor.expect("backwards cursor");
+
+    let backwards_items = store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: None,
+            include_archived: false,
+            cursor: Some(backwards_cursor),
+            page_size: 1,
+            sort_direction: SortDirection::Desc,
+        })
+        .await
+        .expect("backwards cursor must accept the opposite direction");
+    assert_eq!(backwards_items.items.len(), 1);
+    assert_eq!(backwards_items.items[0].item_key, "item-2");
+
+    let incompatible_cursor = store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: None,
+            include_archived: false,
+            cursor: Some(next_cursor),
+            page_size: 1,
+            sort_direction: SortDirection::Desc,
+        })
+        .await
+        .expect_err("cursor must reject a different sort direction");
+    assert!(matches!(
+        incompatible_cursor,
+        ThreadStoreError::InvalidRequest { .. }
+    ));
 
     let pool = sqlx::PgPool::connect(database_url.as_str())
         .await
@@ -309,7 +361,7 @@ async fn postgres_projects_raw_history_for_list_apis_and_falls_back_when_incompl
         })
         .await
         .expect("list canonical fallback turns");
-    assert_eq!(fallback_turns.turns.len(), 1);
+    assert_eq!(fallback_turns.turns.len(), 2);
     assert_eq!(fallback_turns.turns[0].status, StoredTurnStatus::Completed);
 
     let fallback_items = store

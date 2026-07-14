@@ -11,6 +11,8 @@ use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_rollout::persisted_rollout_items;
+use serde::Deserialize;
+use serde::Serialize;
 use sqlx::PgPool;
 use sqlx::Postgres;
 use sqlx::QueryBuilder;
@@ -343,14 +345,28 @@ impl PostgresThreadStore {
 
     async fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreResult<TurnPage> {
         validate_page_size(params.page_size, "turn")?;
-        let history = self
-            .load_history_for_projection(params.thread_id, params.include_archived)
+        let cursor = parse_projection_cursor(
+            params.cursor.as_deref(),
+            ProjectionCursorSpec {
+                kind: ProjectionListKind::Turns,
+                thread_id: params.thread_id,
+                sort_direction: params.sort_direction,
+                turn_id: None,
+            },
+        )?;
+        let snapshot = self
+            .load_history_for_projection(
+                params.thread_id,
+                params.include_archived,
+                cursor.as_ref().map(|cursor| cursor.source),
+                cursor.as_ref().map(|cursor| cursor.high_watermark),
+            )
             .await?;
-        let mut turns = project_turns(history.as_slice())?;
+        let mut turns = project_turns(snapshot.items.as_slice())?;
         if matches!(params.sort_direction, SortDirection::Desc) {
             turns.reverse();
         }
-        let offset = parse_cursor(params.cursor.as_deref())?;
+        let offset = cursor.map_or(0, |cursor| cursor.position);
         let total = turns.len();
         let page = turns
             .into_iter()
@@ -359,27 +375,68 @@ impl PostgresThreadStore {
             .map(|turn| stored_turn_from_projected(turn, params.items_view))
             .collect::<ThreadStoreResult<Vec<_>>>()?;
         let next_offset = offset.saturating_add(page.len());
+        let cursor_spec = ProjectionCursorSpec {
+            kind: ProjectionListKind::Turns,
+            thread_id: params.thread_id,
+            sort_direction: params.sort_direction,
+            turn_id: None,
+        };
         Ok(TurnPage {
             turns: page,
-            next_cursor: (next_offset < total).then(|| next_offset.to_string()),
+            next_cursor: (next_offset < total)
+                .then(|| {
+                    encode_projection_cursor(
+                        cursor_spec,
+                        snapshot.source,
+                        snapshot.high_watermark,
+                        next_offset,
+                    )
+                })
+                .transpose()?,
             backwards_cursor: (offset > 0)
-                .then(|| offset.saturating_sub(params.page_size).to_string()),
+                .then(|| {
+                    let backwards_spec = ProjectionCursorSpec {
+                        sort_direction: reverse_sort_direction(params.sort_direction),
+                        ..cursor_spec
+                    };
+                    encode_projection_cursor(
+                        backwards_spec,
+                        snapshot.source,
+                        snapshot.high_watermark,
+                        total.saturating_sub(offset.saturating_add(1)),
+                    )
+                })
+                .transpose()?,
         })
     }
 
     async fn list_items(&self, params: ListItemsParams) -> ThreadStoreResult<ItemPage> {
         validate_page_size(params.page_size, "item")?;
-        let history = self
-            .load_history_for_projection(params.thread_id, params.include_archived)
+        let cursor = parse_projection_cursor(
+            params.cursor.as_deref(),
+            ProjectionCursorSpec {
+                kind: ProjectionListKind::Items,
+                thread_id: params.thread_id,
+                sort_direction: params.sort_direction,
+                turn_id: params.turn_id.as_deref(),
+            },
+        )?;
+        let snapshot = self
+            .load_history_for_projection(
+                params.thread_id,
+                params.include_archived,
+                cursor.as_ref().map(|cursor| cursor.source),
+                cursor.as_ref().map(|cursor| cursor.high_watermark),
+            )
             .await?;
-        let mut items = project_thread_items(history.as_slice())?;
+        let mut items = project_thread_items(snapshot.items.as_slice())?;
         if let Some(turn_id) = params.turn_id.as_deref() {
             items.retain(|item| item.turn_id.as_deref() == Some(turn_id));
         }
         if matches!(params.sort_direction, SortDirection::Desc) {
             items.reverse();
         }
-        let offset = parse_cursor(params.cursor.as_deref())?;
+        let offset = cursor.map_or(0, |cursor| cursor.position);
         let total = items.len();
         let page = items
             .into_iter()
@@ -387,11 +444,38 @@ impl PostgresThreadStore {
             .take(params.page_size)
             .collect::<Vec<_>>();
         let next_offset = offset.saturating_add(page.len());
+        let cursor_spec = ProjectionCursorSpec {
+            kind: ProjectionListKind::Items,
+            thread_id: params.thread_id,
+            sort_direction: params.sort_direction,
+            turn_id: params.turn_id.as_deref(),
+        };
         Ok(ItemPage {
             items: page,
-            next_cursor: (next_offset < total).then(|| next_offset.to_string()),
+            next_cursor: (next_offset < total)
+                .then(|| {
+                    encode_projection_cursor(
+                        cursor_spec,
+                        snapshot.source,
+                        snapshot.high_watermark,
+                        next_offset,
+                    )
+                })
+                .transpose()?,
             backwards_cursor: (offset > 0)
-                .then(|| offset.saturating_sub(params.page_size).to_string()),
+                .then(|| {
+                    let backwards_spec = ProjectionCursorSpec {
+                        sort_direction: reverse_sort_direction(params.sort_direction),
+                        ..cursor_spec
+                    };
+                    encode_projection_cursor(
+                        backwards_spec,
+                        snapshot.source,
+                        snapshot.high_watermark,
+                        total.saturating_sub(offset.saturating_add(1)),
+                    )
+                })
+                .transpose()?,
         })
     }
 
@@ -484,44 +568,84 @@ impl PostgresThreadStore {
         Ok(thread)
     }
 
-    /// Reads raw append history when it is complete. Threads created before the
-    /// raw log migration retain the canonical replay history because transient
-    /// events omitted from that history cannot be recovered accurately.
+    /// Reads a fixed projection snapshot. A cursor pins both the source and its
+    /// high-watermark, so later appends cannot shift subsequent pages.
+    ///
+    /// Threads created before the raw log migration use canonical legacy
+    /// history. That fallback is explicitly not raw-complete: transient events
+    /// omitted by the legacy persistence policy cannot be reconstructed.
     async fn load_history_for_projection(
         &self,
         thread_id: ThreadId,
         include_archived: bool,
-    ) -> ThreadStoreResult<Vec<RolloutItem>> {
+        source_hint: Option<ProjectionHistorySource>,
+        high_watermark_hint: Option<i64>,
+    ) -> ThreadStoreResult<ProjectionHistorySnapshot> {
         let thread = self.load_thread(thread_id, include_archived).await?;
         reject_paginated_history_mode(thread.history_mode)?;
         let pool = self.pool().await?;
-        let raw_history_complete = sqlx::query_scalar::<_, bool>(
-            "SELECT raw_history_complete FROM codex_thread_store_threads WHERE thread_id = $1",
-        )
-        .bind(thread_id.to_string())
-        .fetch_one(pool)
-        .await
-        .map_err(|_| postgres_error("read raw history status"))?;
-        let items = if raw_history_complete {
-            sqlx::query_scalar::<_, Json<RolloutItem>>(
-                "SELECT item FROM codex_thread_store_raw_items \
-                 WHERE thread_id = $1 ORDER BY raw_ordinal ASC",
+        let source = match source_hint {
+            Some(source) => source,
+            None => {
+                let raw_history_complete = sqlx::query_scalar::<_, bool>(
+                    "SELECT raw_history_complete FROM codex_thread_store_threads WHERE thread_id = $1",
+                )
+                .bind(thread_id.to_string())
+                .fetch_one(pool)
+                .await
+                .map_err(|_| postgres_error("read raw history status"))?;
+                if raw_history_complete {
+                    ProjectionHistorySource::Raw
+                } else {
+                    ProjectionHistorySource::CanonicalFallback
+                }
+            }
+        };
+        let high_watermark = match (source, high_watermark_hint) {
+            (_, Some(high_watermark)) => high_watermark,
+            (ProjectionHistorySource::Raw, None) => sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(MAX(raw_ordinal), -1) FROM codex_thread_store_raw_items \
+                 WHERE thread_id = $1",
             )
             .bind(thread_id.to_string())
+            .fetch_one(pool)
+            .await
+            .map_err(|_| postgres_error("read raw projection high-watermark"))?,
+            (ProjectionHistorySource::CanonicalFallback, None) => sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(MAX(ordinal), -1) FROM codex_thread_store_items \
+                 WHERE thread_id = $1",
+            )
+            .bind(thread_id.to_string())
+            .fetch_one(pool)
+            .await
+            .map_err(|_| postgres_error("read canonical projection high-watermark"))?,
+        };
+        let items = if matches!(source, ProjectionHistorySource::Raw) {
+            sqlx::query_scalar::<_, Json<RolloutItem>>(
+                "SELECT item FROM codex_thread_store_raw_items \
+                 WHERE thread_id = $1 AND raw_ordinal <= $2 ORDER BY raw_ordinal ASC",
+            )
+            .bind(thread_id.to_string())
+            .bind(high_watermark)
             .fetch_all(pool)
             .await
             .map_err(|_| postgres_error("load raw projection history"))?
         } else {
             sqlx::query_scalar::<_, Json<RolloutItem>>(
                 "SELECT item FROM codex_thread_store_items \
-                 WHERE thread_id = $1 ORDER BY ordinal ASC",
+                 WHERE thread_id = $1 AND ordinal <= $2 ORDER BY ordinal ASC",
             )
             .bind(thread_id.to_string())
+            .bind(high_watermark)
             .fetch_all(pool)
             .await
             .map_err(|_| postgres_error("load canonical projection history"))?
         };
-        Ok(items.into_iter().map(|item| item.0).collect())
+        Ok(ProjectionHistorySnapshot {
+            source,
+            high_watermark,
+            items: items.into_iter().map(|item| item.0).collect(),
+        })
     }
 
     async fn require_thread(&self, thread_id: ThreadId) -> ThreadStoreResult<()> {
@@ -826,6 +950,96 @@ fn parse_cursor(cursor: Option<&str>) -> ThreadStoreResult<usize> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectionHistorySource {
+    Raw,
+    CanonicalFallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectionListKind {
+    Turns,
+    Items,
+}
+
+/// A pagination cursor pins a replay source and raw/canonical ordinal. This
+/// makes it a snapshot cursor, not just a positional offset into mutable data.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectionCursor {
+    version: u8,
+    kind: ProjectionListKind,
+    thread_id: String,
+    source: ProjectionHistorySource,
+    high_watermark: i64,
+    sort_direction: SortDirection,
+    turn_id: Option<String>,
+    position: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectionCursorSpec<'a> {
+    kind: ProjectionListKind,
+    thread_id: ThreadId,
+    sort_direction: SortDirection,
+    turn_id: Option<&'a str>,
+}
+
+struct ProjectionHistorySnapshot {
+    source: ProjectionHistorySource,
+    high_watermark: i64,
+    items: Vec<RolloutItem>,
+}
+
+fn parse_projection_cursor(
+    cursor: Option<&str>,
+    spec: ProjectionCursorSpec<'_>,
+) -> ThreadStoreResult<Option<ProjectionCursor>> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    let cursor = serde_json::from_str::<ProjectionCursor>(cursor).map_err(|_| {
+        ThreadStoreError::InvalidRequest {
+            message: "invalid PostgreSQL projection cursor".to_string(),
+        }
+    })?;
+    if cursor.version != 1
+        || cursor.kind != spec.kind
+        || cursor.thread_id != spec.thread_id.to_string()
+        || cursor.sort_direction != spec.sort_direction
+        || cursor.turn_id.as_deref() != spec.turn_id
+        || cursor.high_watermark < -1
+    {
+        return Err(ThreadStoreError::InvalidRequest {
+            message: "PostgreSQL projection cursor is incompatible with this request".to_string(),
+        });
+    }
+    Ok(Some(cursor))
+}
+
+fn encode_projection_cursor(
+    spec: ProjectionCursorSpec<'_>,
+    source: ProjectionHistorySource,
+    high_watermark: i64,
+    position: usize,
+) -> ThreadStoreResult<String> {
+    serde_json::to_string(&ProjectionCursor {
+        version: 1,
+        kind: spec.kind,
+        thread_id: spec.thread_id.to_string(),
+        source,
+        high_watermark,
+        sort_direction: spec.sort_direction,
+        turn_id: spec.turn_id.map(str::to_string),
+        position,
+    })
+    .map_err(|err| ThreadStoreError::Internal {
+        message: format!("failed to serialize PostgreSQL projection cursor: {err}"),
+    })
+}
+
 struct ProjectedTurn {
     turn: Turn,
     raw_items: Vec<RolloutItem>,
@@ -983,6 +1197,13 @@ fn validate_page_size(page_size: usize, resource: &str) -> ThreadStoreResult<()>
         });
     }
     Ok(())
+}
+
+fn reverse_sort_direction(sort_direction: SortDirection) -> SortDirection {
+    match sort_direction {
+        SortDirection::Asc => SortDirection::Desc,
+        SortDirection::Desc => SortDirection::Asc,
+    }
 }
 
 fn matches_search_term(thread: &StoredThread, search_term: Option<&str>) -> bool {

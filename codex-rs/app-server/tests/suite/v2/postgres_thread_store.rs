@@ -14,12 +14,19 @@ use codex_app_server_protocol::ThreadDeleteParams;
 use codex_app_server_protocol::ThreadDeleteResponse;
 use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
+use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemsListParams;
+use codex_app_server_protocol::ThreadItemsListResponse;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadRollbackParams;
 use codex_app_server_protocol::ThreadRollbackResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::ThreadTurnsListParams;
+use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::UserInput;
 use pretty_assertions::assert_eq;
@@ -93,6 +100,62 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
         assert_eq!(thread.id, thread_id);
         assert_eq!(thread.turns.len(), 2, "both turns must survive restart");
 
+        let read_id = second
+            .send_thread_read_request(ThreadReadParams {
+                thread_id: thread_id.clone(),
+                include_turns: true,
+            })
+            .await?;
+        let read: JSONRPCResponse = timeout(
+            DEFAULT_READ_TIMEOUT,
+            second.read_stream_until_response_message(RequestId::Integer(read_id)),
+        )
+        .await??;
+        let ThreadReadResponse { thread } = to_response(read)?;
+        assert_eq!(
+            thread.turns.len(),
+            2,
+            "thread/read must replay PostgreSQL history"
+        );
+
+        let turns_list_id = second
+            .send_thread_turns_list_request(ThreadTurnsListParams {
+                thread_id: thread_id.clone(),
+                cursor: None,
+                limit: Some(10),
+                sort_direction: None,
+                items_view: None,
+            })
+            .await?;
+        let turns_list: JSONRPCResponse = timeout(
+            DEFAULT_READ_TIMEOUT,
+            second.read_stream_until_response_message(RequestId::Integer(turns_list_id)),
+        )
+        .await??;
+        let ThreadTurnsListResponse { data, .. } = to_response(turns_list)?;
+        assert_eq!(data.len(), 2, "thread/turns/list must work after restart");
+
+        let items_list_id = second
+            .send_thread_items_list_request(ThreadItemsListParams {
+                thread_id: thread_id.clone(),
+                turn_id: None,
+                cursor: None,
+                limit: Some(10),
+                sort_direction: None,
+            })
+            .await?;
+        let items_list: JSONRPCResponse = timeout(
+            DEFAULT_READ_TIMEOUT,
+            second.read_stream_until_response_message(RequestId::Integer(items_list_id)),
+        )
+        .await??;
+        let ThreadItemsListResponse { data, .. } = to_response(items_list)?;
+        assert_eq!(
+            materialized_user_texts(data.as_slice()),
+            vec!["first persisted turn", "second persisted turn"],
+            "thread/items/list must use the materialized PostgreSQL projection after restart"
+        );
+
         complete_turn(&mut second, &thread_id, "turn after process restart").await?;
 
         let fork_id = second
@@ -155,6 +218,22 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
         }
     }
     test_result
+}
+
+fn materialized_user_texts(items: &[ThreadItem]) -> Vec<&str> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ThreadItem::UserMessage { content, .. } => match content.first()? {
+                UserInput::Text { text, .. } => Some(text.as_str()),
+                UserInput::Image { .. }
+                | UserInput::LocalImage { .. }
+                | UserInput::Skill { .. }
+                | UserInput::Mention { .. } => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 async fn complete_turn(mcp: &mut TestAppServer, thread_id: &str, text: &str) -> Result<()> {
