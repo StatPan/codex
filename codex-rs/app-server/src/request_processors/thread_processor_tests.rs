@@ -285,6 +285,19 @@ mod thread_processor_behavior_tests {
     }
 
     #[test]
+    fn legacy_turn_cursor_detection_requires_the_exact_legacy_shape() {
+        assert!(is_legacy_thread_turns_cursor(
+            r#"{"turnId":"turn-1","includeAnchor":false}"#
+        ));
+        assert!(!is_legacy_thread_turns_cursor(r#"{"turnId":"turn-1"}"#));
+        assert!(!is_legacy_thread_turns_cursor(
+            r#"{"turnId":"turn-1","includeAnchor":false,"position":1}"#
+        ));
+        assert!(!is_legacy_thread_turns_cursor("signed-payload.signature"));
+        assert!(!is_legacy_thread_turns_cursor("not-json"));
+    }
+
+    #[test]
     fn thread_turns_list_merges_in_progress_active_turn_before_agent_status_running() {
         let persisted_items = vec![RolloutItem::EventMsg(EventMsg::UserMessage(
             codex_protocol::protocol::UserMessageEvent {
@@ -325,7 +338,7 @@ mod thread_processor_behavior_tests {
     }
 
     #[test]
-    fn stored_turn_projection_preserves_api_metadata_and_store_owned_fields() {
+    fn stored_turn_projection_preserves_materialized_item_ids_and_store_owned_fields() {
         let raw_items = vec![
             RolloutItem::EventMsg(EventMsg::UserMessage(
                 codex_protocol::protocol::UserMessageEvent {
@@ -345,18 +358,24 @@ mod thread_processor_behavior_tests {
                 },
             )),
         ];
-        let projected_items = build_legacy_api_turns_from_rollout_items(&raw_items)
-            .into_iter()
-            .flat_map(|turn| turn.items)
-            .collect::<Vec<_>>();
         let metadata = Turn {
             id: "turn-1".to_string(),
-            items: vec![ThreadItem::AgentMessage {
-                id: "metadata-item".to_string(),
-                text: "metadata item must be replaced".to_string(),
-                phase: None,
-                memory_citation: None,
-            }],
+            items: vec![
+                ThreadItem::UserMessage {
+                    id: "stable-user-id".to_string(),
+                    client_id: None,
+                    content: vec![V2UserInput::Text {
+                        text: "materialized user".to_string(),
+                        text_elements: Vec::new(),
+                    }],
+                },
+                ThreadItem::AgentMessage {
+                    id: "stable-agent-id".to_string(),
+                    text: "materialized response".to_string(),
+                    phase: None,
+                    memory_citation: None,
+                },
+            ],
             items_view: TurnItemsView::Full,
             status: TurnStatus::InProgress,
             error: None,
@@ -387,7 +406,7 @@ mod thread_processor_behavior_tests {
             actual,
             Turn {
                 id: "turn-1".to_string(),
-                items: projected_items,
+                items: metadata.items,
                 items_view: TurnItemsView::Summary,
                 status: TurnStatus::Failed,
                 error: Some(codex_app_server_protocol::TurnError {
@@ -400,7 +419,6 @@ mod thread_processor_behavior_tests {
                 duration_ms: Some(1_000),
             }
         );
-        assert_eq!(actual.items.len(), 2);
         let [
             ThreadItem::UserMessage {
                 id: user_id,
@@ -414,17 +432,16 @@ mod thread_processor_behavior_tests {
         else {
             panic!("summary projection must retain one user and one agent item");
         };
-        assert!(!user_id.is_empty());
-        assert!(!agent_id.is_empty());
-        assert_ne!(user_id, agent_id);
+        assert_eq!(user_id, "stable-user-id");
+        assert_eq!(agent_id, "stable-agent-id");
         assert_eq!(
             content,
             &vec![V2UserInput::Text {
-                text: "stored item".to_string(),
+                text: "materialized user".to_string(),
                 text_elements: Vec::new(),
             }]
         );
-        assert_eq!(text, "stored response");
+        assert_eq!(text, "materialized response");
     }
 
     #[test]

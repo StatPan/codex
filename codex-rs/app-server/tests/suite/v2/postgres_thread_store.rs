@@ -28,6 +28,7 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
+use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::UserInput;
 use pretty_assertions::assert_eq;
@@ -156,13 +157,25 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
             "thread/read must replay PostgreSQL history"
         );
 
+        let legacy_cursor = serde_json::json!({
+            "turnId": expected_turns[0].id,
+            "includeAnchor": false,
+        })
+        .to_string();
+        let legacy_page = list_turn_page(&mut second, &thread_id, Some(legacy_cursor)).await?;
+        assert_eq!(
+            legacy_page.data,
+            expected_turns[1..],
+            "a strict legacy turn cursor must continue through the full-history paginator after a PostgreSQL restart"
+        );
+
         let turns_list_id = second
             .send_thread_turns_list_request(ThreadTurnsListParams {
                 thread_id: thread_id.clone(),
                 cursor: None,
                 limit: Some(10),
-                sort_direction: None,
-                items_view: None,
+                sort_direction: Some(SortDirection::Asc),
+                items_view: Some(TurnItemsView::Summary),
             })
             .await?;
         let turns_list: JSONRPCResponse = timeout(
@@ -170,8 +183,14 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
             second.read_stream_until_response_message(RequestId::Integer(turns_list_id)),
         )
         .await??;
-        let ThreadTurnsListResponse { data, .. } = to_response(turns_list)?;
-        assert_eq!(data.len(), 2, "thread/turns/list must work after restart");
+        let ThreadTurnsListResponse {
+            data: listed_turns, ..
+        } = to_response(turns_list)?;
+        assert_eq!(
+            listed_turns.len(),
+            2,
+            "thread/turns/list must work after restart"
+        );
 
         let items_list_id = second
             .send_thread_items_list_request(ThreadItemsListParams {
@@ -187,11 +206,21 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
             second.read_stream_until_response_message(RequestId::Integer(items_list_id)),
         )
         .await??;
-        let ThreadItemsListResponse { data, .. } = to_response(items_list)?;
+        let ThreadItemsListResponse {
+            data: listed_items, ..
+        } = to_response(items_list)?;
         assert_eq!(
-            materialized_user_texts(data.as_slice()),
+            materialized_user_texts(listed_items.as_slice()),
             vec!["first persisted turn", "second persisted turn"],
             "thread/items/list must use the materialized PostgreSQL projection after restart"
+        );
+        assert_eq!(
+            listed_turns
+                .iter()
+                .flat_map(|turn| turn.items.iter().map(ThreadItem::id))
+                .collect::<Vec<_>>(),
+            listed_items.iter().map(ThreadItem::id).collect::<Vec<_>>(),
+            "summary turns/list must preserve the stable item IDs exposed by items/list across multiple turns"
         );
 
         complete_turn(&mut second, &thread_id, "turn after process restart").await?;

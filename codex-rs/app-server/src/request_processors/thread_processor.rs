@@ -2440,39 +2440,42 @@ impl ThreadRequestProcessor {
             .unwrap_or(THREAD_TURNS_DEFAULT_LIMIT)
             .clamp(1, THREAD_TURNS_MAX_LIMIT);
 
-        match self
-            .thread_store
-            .list_turns(StoreListTurnsParams {
-                thread_id: thread_uuid,
-                include_archived: true,
-                cursor: cursor.clone(),
-                page_size,
-                sort_direction: match sort_direction {
-                    SortDirection::Asc => StoreSortDirection::Asc,
-                    SortDirection::Desc => StoreSortDirection::Desc,
-                },
-                items_view: match items_view {
-                    TurnItemsView::NotLoaded => StoreTurnItemsView::NotLoaded,
-                    TurnItemsView::Summary => StoreTurnItemsView::Summary,
-                    TurnItemsView::Full => StoreTurnItemsView::Full,
-                },
-            })
-            .await
-        {
-            Ok(page) => return stored_turns_page_response(page, items_view),
-            Err(ThreadStoreError::Unsupported { .. }) => {}
-            Err(ThreadStoreError::InvalidRequest { message }) => {
-                return Err(invalid_request(message));
-            }
-            Err(ThreadStoreError::ThreadNotFound { thread_id }) => {
-                return Err(invalid_request(format!(
-                    "no rollout found for thread id {thread_id}"
-                )));
-            }
-            Err(err) => {
-                return Err(internal_error(format!(
-                    "failed to list thread turns: {err}"
-                )));
+        let has_legacy_cursor = cursor.as_deref().is_some_and(is_legacy_thread_turns_cursor);
+        if !has_legacy_cursor {
+            match self
+                .thread_store
+                .list_turns(StoreListTurnsParams {
+                    thread_id: thread_uuid,
+                    include_archived: true,
+                    cursor: cursor.clone(),
+                    page_size,
+                    sort_direction: match sort_direction {
+                        SortDirection::Asc => StoreSortDirection::Asc,
+                        SortDirection::Desc => StoreSortDirection::Desc,
+                    },
+                    items_view: match items_view {
+                        TurnItemsView::NotLoaded => StoreTurnItemsView::NotLoaded,
+                        TurnItemsView::Summary => StoreTurnItemsView::Summary,
+                        TurnItemsView::Full => StoreTurnItemsView::Full,
+                    },
+                })
+                .await
+            {
+                Ok(page) => return stored_turns_page_response(page, items_view),
+                Err(ThreadStoreError::Unsupported { .. }) => {}
+                Err(ThreadStoreError::InvalidRequest { message }) => {
+                    return Err(invalid_request(message));
+                }
+                Err(ThreadStoreError::ThreadNotFound { thread_id }) => {
+                    return Err(invalid_request(format!(
+                        "no rollout found for thread id {thread_id}"
+                    )));
+                }
+                Err(err) => {
+                    return Err(internal_error(format!(
+                        "failed to list thread turns: {err}"
+                    )));
+                }
             }
         }
 
@@ -3950,10 +3953,14 @@ struct ThreadTurnsPage {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ThreadTurnsCursor {
     turn_id: String,
     include_anchor: bool,
+}
+
+fn is_legacy_thread_turns_cursor(cursor: &str) -> bool {
+    serde_json::from_str::<ThreadTurnsCursor>(cursor).is_ok()
 }
 
 fn paginate_thread_turns(
@@ -4101,7 +4108,7 @@ fn api_turn_from_stored_turn(
 ) -> Result<Turn, JSONRPCErrorError> {
     let StoredTurn {
         turn_id,
-        items,
+        items: _,
         metadata_json,
         turn_created_at_ms: _,
         items_view,
@@ -4136,12 +4143,6 @@ fn api_turn_from_stored_turn(
         return Err(internal_error(format!(
             "stored turn {turn_id} returned {stored_items_view:?} items for a {requested_items_view:?} request"
         )));
-    }
-    if !items.is_empty() {
-        turn.items = build_legacy_api_turns_from_rollout_items(&items)
-            .into_iter()
-            .flat_map(|turn| turn.items)
-            .collect();
     }
     turn.status = match status {
         StoreTurnStatus::Completed => TurnStatus::Completed,

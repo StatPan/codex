@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use codex_protocol::ThreadId;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::protocol::AgentMessageEvent;
@@ -255,14 +257,22 @@ async fn postgres_turn_cursor_survives_new_store_and_rejects_incompatible_reques
     assert_eq!(first_page.turns.len(), 1);
     assert_eq!(first_page.turns[0].turn_id, "turn-1");
     let turns_cursor = first_page.next_cursor.expect("turn continuation cursor");
-    let cursor_json: serde_json::Value =
-        serde_json::from_str(&turns_cursor).expect("projection cursor JSON");
+    let cursor_json = projection_cursor_payload(turns_cursor.as_str());
     assert_eq!(cursor_json["kind"], "turns");
     assert_eq!(cursor_json["source"], "raw");
     assert_eq!(cursor_json["threadId"], thread_id.to_string());
     assert_eq!(cursor_json["sortDirection"], "Asc");
-    let mut wrong_source_cursor = cursor_json;
-    wrong_source_cursor["source"] = serde_json::json!("canonical_fallback");
+
+    let inspection_pool = sqlx::PgPool::connect(database_url.as_str())
+        .await
+        .expect("connect to inspect cursor secret");
+    let cursor_secret_before_restart = sqlx::query_scalar::<_, Uuid>(
+        "SELECT projection_cursor_secret FROM codex_thread_store_threads WHERE thread_id = $1",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&inspection_pool)
+    .await
+    .expect("read projection cursor secret before restart");
 
     let first_item_page = store
         .list_items(ListItemsParams {
@@ -312,11 +322,91 @@ async fn postgres_turn_cursor_survives_new_store_and_rejects_incompatible_reques
     assert_eq!(continued.turns[0].turn_id, "turn-2");
     assert_eq!(continued.next_cursor, None);
 
+    let cursor_secret_after_restart = sqlx::query_scalar::<_, Uuid>(
+        "SELECT projection_cursor_secret FROM codex_thread_store_threads WHERE thread_id = $1",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(&inspection_pool)
+    .await
+    .expect("read projection cursor secret after restart");
+    assert_eq!(
+        cursor_secret_after_restart, cursor_secret_before_restart,
+        "cursor signing material must remain stable across store restarts"
+    );
+
+    for (field, replacement) in [
+        ("version", serde_json::json!(2)),
+        ("kind", serde_json::json!("items")),
+        (
+            "threadId",
+            serde_json::json!(ThreadId::default().to_string()),
+        ),
+        ("source", serde_json::json!("canonical_fallback")),
+        ("highWatermark", serde_json::json!(9_999)),
+        ("sortDirection", serde_json::json!("Desc")),
+        ("turnId", serde_json::json!("turn-1")),
+        ("position", serde_json::json!(9_999)),
+    ] {
+        let tampered_cursor = tamper_projection_cursor(&turns_cursor, field, replacement);
+        let error = restarted_store
+            .list_turns(ListTurnsParams {
+                thread_id,
+                include_archived: false,
+                cursor: Some(tampered_cursor),
+                page_size: 10,
+                sort_direction: SortDirection::Asc,
+                items_view: StoredTurnItemsView::Summary,
+            })
+            .await
+            .expect_err("caller-tampered cursor payload must be rejected");
+        assert!(matches!(error, ThreadStoreError::InvalidRequest { .. }));
+        assert!(
+            error.to_string().contains("authentication"),
+            "field {field} was not rejected by cursor authentication: {error}"
+        );
+    }
+
+    let continued_items = restarted_store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: None,
+            include_archived: false,
+            cursor: Some(items_cursor.clone()),
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+        })
+        .await
+        .expect("continue item cursor with a fresh store instance");
+    assert_eq!(continued_items.items.len(), 3);
+    assert_eq!(continued_items.next_cursor, None);
+
+    let tampered_item_cursor = tamper_projection_cursor(
+        items_cursor.as_str(),
+        "highWatermark",
+        serde_json::json!(9_999),
+    );
+    let tampered_item_error = restarted_store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: None,
+            include_archived: false,
+            cursor: Some(tampered_item_cursor),
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+        })
+        .await
+        .expect_err("caller-tampered item cursor must be rejected");
+    assert!(matches!(
+        tampered_item_error,
+        ThreadStoreError::InvalidRequest { .. }
+    ));
+    assert!(tampered_item_error.to_string().contains("authentication"));
+
     let wrong_direction = restarted_store
         .list_turns(ListTurnsParams {
             thread_id,
             include_archived: false,
-            cursor: Some(turns_cursor),
+            cursor: Some(turns_cursor.clone()),
             page_size: 10,
             sort_direction: SortDirection::Desc,
             items_view: StoredTurnItemsView::Summary,
@@ -341,22 +431,6 @@ async fn postgres_turn_cursor_survives_new_store_and_rejects_incompatible_reques
         .expect_err("item cursor must not be accepted by the turn projection");
     assert!(matches!(
         wrong_projection,
-        ThreadStoreError::InvalidRequest { .. }
-    ));
-
-    let wrong_source = restarted_store
-        .list_turns(ListTurnsParams {
-            thread_id,
-            include_archived: false,
-            cursor: Some(wrong_source_cursor.to_string()),
-            page_size: 10,
-            sort_direction: SortDirection::Asc,
-            items_view: StoredTurnItemsView::Summary,
-        })
-        .await
-        .expect_err("cursor history source must match the thread projection source");
-    assert!(matches!(
-        wrong_source,
         ThreadStoreError::InvalidRequest { .. }
     ));
 
@@ -452,8 +526,7 @@ async fn postgres_projects_raw_history_for_list_apis_and_falls_back_when_incompl
     assert_eq!(items.items[0].turn_id.as_deref(), Some("turn-raw"));
     assert_eq!(items.backwards_cursor, None);
     let next_cursor = items.next_cursor.clone().expect("next cursor");
-    let cursor: serde_json::Value =
-        serde_json::from_str(next_cursor.as_str()).expect("projection cursor JSON");
+    let cursor = projection_cursor_payload(next_cursor.as_str());
     assert_eq!(cursor["source"], "raw");
     assert_eq!(cursor["highWatermark"], 4);
     assert_eq!(cursor["sortDirection"], "Asc");
@@ -622,4 +695,24 @@ fn agent_message(message: &str) -> RolloutItem {
         phase: None,
         memory_citation: None,
     }))
+}
+
+fn projection_cursor_payload(cursor: &str) -> serde_json::Value {
+    let (encoded_payload, _) = cursor.split_once('.').expect("signed projection cursor");
+    let payload = URL_SAFE_NO_PAD
+        .decode(encoded_payload)
+        .expect("base64 cursor payload");
+    serde_json::from_slice(payload.as_slice()).expect("projection cursor JSON payload")
+}
+
+fn tamper_projection_cursor(cursor: &str, field: &str, replacement: serde_json::Value) -> String {
+    let (_, signature) = cursor.split_once('.').expect("signed projection cursor");
+    let mut payload = projection_cursor_payload(cursor);
+    payload[field] = replacement;
+    let encoded_payload = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&payload)
+            .expect("serialize tampered projection cursor payload")
+            .as_slice(),
+    );
+    format!("{encoded_payload}.{signature}")
 }

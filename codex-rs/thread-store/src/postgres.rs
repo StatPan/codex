@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use codex_app_server_protocol::ThreadHistoryBuilder;
 use codex_app_server_protocol::Turn;
@@ -11,14 +13,18 @@ use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_rollout::persisted_rollout_items;
+use hmac::Hmac;
+use hmac::Mac;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Sha256;
 use sqlx::PgPool;
 use sqlx::Postgres;
 use sqlx::QueryBuilder;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
 use tokio::sync::OnceCell;
+use uuid::Uuid;
 
 use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
@@ -54,6 +60,8 @@ use crate::error::reject_paginated_history_mode;
 use crate::types::append_items_match;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./postgres_migrations");
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// Connection settings for [`PostgresThreadStore`].
 ///
@@ -345,6 +353,9 @@ impl PostgresThreadStore {
 
     async fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreResult<TurnPage> {
         validate_page_size(params.page_size, "turn")?;
+        let cursor_secret = self
+            .projection_cursor_secret(params.thread_id, params.include_archived)
+            .await?;
         let cursor = parse_projection_cursor(
             params.cursor.as_deref(),
             ProjectionCursorSpec {
@@ -353,6 +364,7 @@ impl PostgresThreadStore {
                 sort_direction: params.sort_direction,
                 turn_id: None,
             },
+            cursor_secret,
         )?;
         let snapshot = self
             .load_history_for_projection(
@@ -390,6 +402,7 @@ impl PostgresThreadStore {
                         snapshot.source,
                         snapshot.high_watermark,
                         next_offset,
+                        cursor_secret,
                     )
                 })
                 .transpose()?,
@@ -404,6 +417,7 @@ impl PostgresThreadStore {
                         snapshot.source,
                         snapshot.high_watermark,
                         total.saturating_sub(offset.saturating_add(1)),
+                        cursor_secret,
                     )
                 })
                 .transpose()?,
@@ -412,6 +426,9 @@ impl PostgresThreadStore {
 
     async fn list_items(&self, params: ListItemsParams) -> ThreadStoreResult<ItemPage> {
         validate_page_size(params.page_size, "item")?;
+        let cursor_secret = self
+            .projection_cursor_secret(params.thread_id, params.include_archived)
+            .await?;
         let cursor = parse_projection_cursor(
             params.cursor.as_deref(),
             ProjectionCursorSpec {
@@ -420,6 +437,7 @@ impl PostgresThreadStore {
                 sort_direction: params.sort_direction,
                 turn_id: params.turn_id.as_deref(),
             },
+            cursor_secret,
         )?;
         let snapshot = self
             .load_history_for_projection(
@@ -459,6 +477,7 @@ impl PostgresThreadStore {
                         snapshot.source,
                         snapshot.high_watermark,
                         next_offset,
+                        cursor_secret,
                     )
                 })
                 .transpose()?,
@@ -473,6 +492,7 @@ impl PostgresThreadStore {
                         snapshot.source,
                         snapshot.high_watermark,
                         total.saturating_sub(offset.saturating_add(1)),
+                        cursor_secret,
                     )
                 })
                 .transpose()?,
@@ -566,6 +586,22 @@ impl PostgresThreadStore {
             return Err(archived_thread_error(thread_id));
         }
         Ok(thread)
+    }
+
+    async fn projection_cursor_secret(
+        &self,
+        thread_id: ThreadId,
+        include_archived: bool,
+    ) -> ThreadStoreResult<Uuid> {
+        let thread = self.load_thread(thread_id, include_archived).await?;
+        reject_paginated_history_mode(thread.history_mode)?;
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT projection_cursor_secret FROM codex_thread_store_threads WHERE thread_id = $1",
+        )
+        .bind(thread_id.to_string())
+        .fetch_one(self.pool().await?)
+        .await
+        .map_err(|_| postgres_error("read projection cursor secret"))
     }
 
     /// Reads a fixed projection snapshot. A cursor pins both the source and its
@@ -1001,11 +1037,39 @@ struct ProjectionHistorySnapshot {
 fn parse_projection_cursor(
     cursor: Option<&str>,
     spec: ProjectionCursorSpec<'_>,
+    cursor_secret: Uuid,
 ) -> ThreadStoreResult<Option<ProjectionCursor>> {
     let Some(cursor) = cursor else {
         return Ok(None);
     };
-    let cursor = serde_json::from_str::<ProjectionCursor>(cursor).map_err(|_| {
+    let (encoded_payload, encoded_signature) =
+        cursor
+            .split_once('.')
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: "invalid PostgreSQL projection cursor".to_string(),
+            })?;
+    let payload =
+        URL_SAFE_NO_PAD
+            .decode(encoded_payload)
+            .map_err(|_| ThreadStoreError::InvalidRequest {
+                message: "invalid PostgreSQL projection cursor".to_string(),
+            })?;
+    let signature = URL_SAFE_NO_PAD.decode(encoded_signature).map_err(|_| {
+        ThreadStoreError::InvalidRequest {
+            message: "invalid PostgreSQL projection cursor".to_string(),
+        }
+    })?;
+    let mut mac = HmacSha256::new_from_slice(cursor_secret.as_bytes()).map_err(|_| {
+        ThreadStoreError::Internal {
+            message: "failed to initialize PostgreSQL projection cursor authentication".to_string(),
+        }
+    })?;
+    mac.update(payload.as_slice());
+    mac.verify_slice(signature.as_slice())
+        .map_err(|_| ThreadStoreError::InvalidRequest {
+            message: "invalid PostgreSQL projection cursor authentication".to_string(),
+        })?;
+    let cursor = serde_json::from_slice::<ProjectionCursor>(payload.as_slice()).map_err(|_| {
         ThreadStoreError::InvalidRequest {
             message: "invalid PostgreSQL projection cursor".to_string(),
         }
@@ -1029,8 +1093,9 @@ fn encode_projection_cursor(
     source: ProjectionHistorySource,
     high_watermark: i64,
     position: usize,
+    cursor_secret: Uuid,
 ) -> ThreadStoreResult<String> {
-    serde_json::to_string(&ProjectionCursor {
+    let payload = serde_json::to_vec(&ProjectionCursor {
         version: 1,
         kind: spec.kind,
         thread_id: spec.thread_id.to_string(),
@@ -1042,7 +1107,19 @@ fn encode_projection_cursor(
     })
     .map_err(|err| ThreadStoreError::Internal {
         message: format!("failed to serialize PostgreSQL projection cursor: {err}"),
-    })
+    })?;
+    let mut mac = HmacSha256::new_from_slice(cursor_secret.as_bytes()).map_err(|_| {
+        ThreadStoreError::Internal {
+            message: "failed to initialize PostgreSQL projection cursor authentication".to_string(),
+        }
+    })?;
+    mac.update(payload.as_slice());
+    let signature = mac.finalize().into_bytes();
+    Ok(format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(payload),
+        URL_SAFE_NO_PAD.encode(signature)
+    ))
 }
 
 struct ProjectedTurn {
