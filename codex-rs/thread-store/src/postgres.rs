@@ -584,22 +584,27 @@ impl PostgresThreadStore {
         let thread = self.load_thread(thread_id, include_archived).await?;
         reject_paginated_history_mode(thread.history_mode)?;
         let pool = self.pool().await?;
+        let raw_history_complete = sqlx::query_scalar::<_, bool>(
+            "SELECT raw_history_complete FROM codex_thread_store_threads WHERE thread_id = $1",
+        )
+        .bind(thread_id.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(|_| postgres_error("read raw history status"))?;
+        let current_source = if raw_history_complete {
+            ProjectionHistorySource::Raw
+        } else {
+            ProjectionHistorySource::CanonicalFallback
+        };
         let source = match source_hint {
-            Some(source) => source,
-            None => {
-                let raw_history_complete = sqlx::query_scalar::<_, bool>(
-                    "SELECT raw_history_complete FROM codex_thread_store_threads WHERE thread_id = $1",
-                )
-                .bind(thread_id.to_string())
-                .fetch_one(pool)
-                .await
-                .map_err(|_| postgres_error("read raw history status"))?;
-                if raw_history_complete {
-                    ProjectionHistorySource::Raw
-                } else {
-                    ProjectionHistorySource::CanonicalFallback
-                }
+            Some(source) if source != current_source => {
+                return Err(ThreadStoreError::InvalidRequest {
+                    message: "PostgreSQL projection cursor history source is incompatible with this thread"
+                        .to_string(),
+                });
             }
+            Some(source) => source,
+            None => current_source,
         };
         let high_watermark = match (source, high_watermark_hint) {
             (_, Some(high_watermark)) => high_watermark,

@@ -2433,6 +2433,48 @@ impl ThreadRequestProcessor {
         } = params;
         let thread_uuid = ThreadId::from_string(&thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let sort_direction = sort_direction.unwrap_or(SortDirection::Desc);
+        let items_view = items_view.unwrap_or(TurnItemsView::Summary);
+        let page_size = limit
+            .map(|value| value as usize)
+            .unwrap_or(THREAD_TURNS_DEFAULT_LIMIT)
+            .clamp(1, THREAD_TURNS_MAX_LIMIT);
+
+        match self
+            .thread_store
+            .list_turns(StoreListTurnsParams {
+                thread_id: thread_uuid,
+                include_archived: true,
+                cursor: cursor.clone(),
+                page_size,
+                sort_direction: match sort_direction {
+                    SortDirection::Asc => StoreSortDirection::Asc,
+                    SortDirection::Desc => StoreSortDirection::Desc,
+                },
+                items_view: match items_view {
+                    TurnItemsView::NotLoaded => StoreTurnItemsView::NotLoaded,
+                    TurnItemsView::Summary => StoreTurnItemsView::Summary,
+                    TurnItemsView::Full => StoreTurnItemsView::Full,
+                },
+            })
+            .await
+        {
+            Ok(page) => return stored_turns_page_response(page, items_view),
+            Err(ThreadStoreError::Unsupported { .. }) => {}
+            Err(ThreadStoreError::InvalidRequest { message }) => {
+                return Err(invalid_request(message));
+            }
+            Err(ThreadStoreError::ThreadNotFound { thread_id }) => {
+                return Err(invalid_request(format!(
+                    "no rollout found for thread id {thread_id}"
+                )));
+            }
+            Err(err) => {
+                return Err(internal_error(format!(
+                    "failed to list thread turns: {err}"
+                )));
+            }
+        }
 
         let items = self
             .load_thread_turns_list_history(thread_uuid)
@@ -2468,8 +2510,8 @@ impl ThreadRequestProcessor {
             ThreadTurnsPageOptions {
                 cursor: cursor.as_deref(),
                 limit,
-                sort_direction: sort_direction.unwrap_or(SortDirection::Desc),
-                items_view: items_view.unwrap_or(TurnItemsView::Summary),
+                sort_direction,
+                items_view,
             },
         )
     }
@@ -4035,6 +4077,89 @@ fn build_thread_turns_page_response(
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
     })
+}
+
+fn stored_turns_page_response(
+    page: codex_thread_store::TurnPage,
+    items_view: TurnItemsView,
+) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
+    let data = page
+        .turns
+        .into_iter()
+        .map(|stored_turn| api_turn_from_stored_turn(stored_turn, items_view))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ThreadTurnsListResponse {
+        data,
+        next_cursor: page.next_cursor,
+        backwards_cursor: page.backwards_cursor,
+    })
+}
+
+fn api_turn_from_stored_turn(
+    stored_turn: StoredTurn,
+    requested_items_view: TurnItemsView,
+) -> Result<Turn, JSONRPCErrorError> {
+    let StoredTurn {
+        turn_id,
+        items,
+        metadata_json,
+        turn_created_at_ms: _,
+        items_view,
+        status,
+        error,
+        started_at,
+        completed_at,
+        duration_ms,
+    } = stored_turn;
+    let metadata_json = metadata_json.ok_or_else(|| {
+        internal_error(format!(
+            "stored turn {turn_id} does not include app-server metadata"
+        ))
+    })?;
+    let mut turn = serde_json::from_slice::<Turn>(&metadata_json).map_err(|err| {
+        internal_error(format!(
+            "failed to deserialize stored turn {turn_id}: {err}"
+        ))
+    })?;
+    if turn.id != turn_id {
+        return Err(internal_error(format!(
+            "stored turn id {turn_id} does not match metadata id {}",
+            turn.id
+        )));
+    }
+    let stored_items_view = match items_view {
+        StoreTurnItemsView::NotLoaded => TurnItemsView::NotLoaded,
+        StoreTurnItemsView::Summary => TurnItemsView::Summary,
+        StoreTurnItemsView::Full => TurnItemsView::Full,
+    };
+    if stored_items_view != requested_items_view {
+        return Err(internal_error(format!(
+            "stored turn {turn_id} returned {stored_items_view:?} items for a {requested_items_view:?} request"
+        )));
+    }
+    if !items.is_empty() {
+        turn.items = build_legacy_api_turns_from_rollout_items(&items)
+            .into_iter()
+            .flat_map(|turn| turn.items)
+            .collect();
+    }
+    turn.status = match status {
+        StoreTurnStatus::Completed => TurnStatus::Completed,
+        StoreTurnStatus::Interrupted => TurnStatus::Interrupted,
+        StoreTurnStatus::Failed => TurnStatus::Failed,
+        StoreTurnStatus::InProgress => TurnStatus::InProgress,
+    };
+    let codex_error_info = turn.error.and_then(|error| error.codex_error_info);
+    turn.error = error.map(|error| codex_app_server_protocol::TurnError {
+        message: error.message,
+        codex_error_info,
+        additional_details: error.additional_details,
+    });
+    turn.started_at = started_at;
+    turn.completed_at = completed_at;
+    turn.duration_ms = duration_ms;
+    apply_thread_turns_items_view(std::slice::from_mut(&mut turn), requested_items_view);
+    Ok(turn)
 }
 
 pub(super) fn build_thread_resume_initial_turns_page(

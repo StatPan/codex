@@ -207,6 +207,186 @@ async fn postgres_rejects_zero_max_connections_before_connecting() {
 }
 
 #[tokio::test]
+async fn postgres_turn_cursor_survives_new_store_and_rejects_incompatible_requests() {
+    let Ok(database_url) = std::env::var("CODEX_POSTGRES_THREAD_STORE_URL") else {
+        eprintln!(
+            "skipping PostgreSQL thread-store test: CODEX_POSTGRES_THREAD_STORE_URL is unset"
+        );
+        return;
+    };
+    let store = PostgresThreadStore::new(PostgresThreadStoreConfig {
+        database_url: database_url.clone(),
+        max_connections: 2,
+    });
+    let thread_id = ThreadId::default();
+    store
+        .create_thread(create_params(thread_id))
+        .await
+        .expect("create PostgreSQL thread");
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            append_id: Uuid::now_v7(),
+            items: vec![
+                turn_started("turn-1"),
+                user_message("first"),
+                agent_message("first response"),
+                turn_complete("turn-1"),
+                turn_started("turn-2"),
+                user_message("second"),
+                agent_message("second response"),
+                turn_complete("turn-2"),
+            ],
+        })
+        .await
+        .expect("append first two turns");
+
+    let first_page = store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: None,
+            page_size: 1,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::Summary,
+        })
+        .await
+        .expect("list first turn page");
+    assert_eq!(first_page.turns.len(), 1);
+    assert_eq!(first_page.turns[0].turn_id, "turn-1");
+    let turns_cursor = first_page.next_cursor.expect("turn continuation cursor");
+    let cursor_json: serde_json::Value =
+        serde_json::from_str(&turns_cursor).expect("projection cursor JSON");
+    assert_eq!(cursor_json["kind"], "turns");
+    assert_eq!(cursor_json["source"], "raw");
+    assert_eq!(cursor_json["threadId"], thread_id.to_string());
+    assert_eq!(cursor_json["sortDirection"], "Asc");
+    let mut wrong_source_cursor = cursor_json;
+    wrong_source_cursor["source"] = serde_json::json!("canonical_fallback");
+
+    let first_item_page = store
+        .list_items(ListItemsParams {
+            thread_id,
+            turn_id: None,
+            include_archived: false,
+            cursor: None,
+            page_size: 1,
+            sort_direction: SortDirection::Asc,
+        })
+        .await
+        .expect("list first item page");
+    let items_cursor = first_item_page
+        .next_cursor
+        .expect("item continuation cursor");
+
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            append_id: Uuid::now_v7(),
+            items: vec![
+                turn_started("turn-after-snapshot"),
+                user_message("later"),
+                agent_message("later response"),
+                turn_complete("turn-after-snapshot"),
+            ],
+        })
+        .await
+        .expect("append turn after cursor snapshot");
+
+    let restarted_store = PostgresThreadStore::new(PostgresThreadStoreConfig {
+        database_url,
+        max_connections: 2,
+    });
+    let continued = restarted_store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: Some(turns_cursor.clone()),
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::Summary,
+        })
+        .await
+        .expect("continue turn cursor with a fresh store instance");
+    assert_eq!(continued.turns.len(), 1);
+    assert_eq!(continued.turns[0].turn_id, "turn-2");
+    assert_eq!(continued.next_cursor, None);
+
+    let wrong_direction = restarted_store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: Some(turns_cursor),
+            page_size: 10,
+            sort_direction: SortDirection::Desc,
+            items_view: StoredTurnItemsView::Summary,
+        })
+        .await
+        .expect_err("turn cursor must reject a different sort direction");
+    assert!(matches!(
+        wrong_direction,
+        ThreadStoreError::InvalidRequest { .. }
+    ));
+
+    let wrong_projection = restarted_store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: Some(items_cursor),
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::Summary,
+        })
+        .await
+        .expect_err("item cursor must not be accepted by the turn projection");
+    assert!(matches!(
+        wrong_projection,
+        ThreadStoreError::InvalidRequest { .. }
+    ));
+
+    let wrong_source = restarted_store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: Some(wrong_source_cursor.to_string()),
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::Summary,
+        })
+        .await
+        .expect_err("cursor history source must match the thread projection source");
+    assert!(matches!(
+        wrong_source,
+        ThreadStoreError::InvalidRequest { .. }
+    ));
+
+    let current = restarted_store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::NotLoaded,
+        })
+        .await
+        .expect("list current turns without the old cursor");
+    assert_eq!(
+        current
+            .turns
+            .iter()
+            .map(|turn| turn.turn_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["turn-1", "turn-2", "turn-after-snapshot"]
+    );
+
+    restarted_store
+        .delete_thread(DeleteThreadParams { thread_id })
+        .await
+        .expect("delete PostgreSQL thread");
+}
+
+#[tokio::test]
 async fn postgres_projects_raw_history_for_list_apis_and_falls_back_when_incomplete() {
     let Ok(database_url) = std::env::var("CODEX_POSTGRES_THREAD_STORE_URL") else {
         eprintln!(

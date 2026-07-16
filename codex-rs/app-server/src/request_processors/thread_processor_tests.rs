@@ -325,6 +325,137 @@ mod thread_processor_behavior_tests {
     }
 
     #[test]
+    fn stored_turn_projection_preserves_api_metadata_and_store_owned_fields() {
+        let raw_items = vec![
+            RolloutItem::EventMsg(EventMsg::UserMessage(
+                codex_protocol::protocol::UserMessageEvent {
+                    client_id: None,
+                    message: "stored item".to_string(),
+                    images: None,
+                    local_images: Vec::new(),
+                    text_elements: Vec::new(),
+                    ..Default::default()
+                },
+            )),
+            RolloutItem::EventMsg(EventMsg::AgentMessage(
+                codex_protocol::protocol::AgentMessageEvent {
+                    message: "stored response".to_string(),
+                    phase: None,
+                    memory_citation: None,
+                },
+            )),
+        ];
+        let projected_items = build_legacy_api_turns_from_rollout_items(&raw_items)
+            .into_iter()
+            .flat_map(|turn| turn.items)
+            .collect::<Vec<_>>();
+        let metadata = Turn {
+            id: "turn-1".to_string(),
+            items: vec![ThreadItem::AgentMessage {
+                id: "metadata-item".to_string(),
+                text: "metadata item must be replaced".to_string(),
+                phase: None,
+                memory_citation: None,
+            }],
+            items_view: TurnItemsView::Full,
+            status: TurnStatus::InProgress,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+        };
+        let stored = StoredTurn {
+            turn_id: metadata.id.clone(),
+            items: raw_items,
+            metadata_json: Some(serde_json::to_vec(&metadata).expect("serialize turn metadata")),
+            turn_created_at_ms: Some(1_700_000_000_000),
+            items_view: StoreTurnItemsView::Summary,
+            status: StoreTurnStatus::Failed,
+            error: Some(codex_thread_store::StoredTurnError {
+                message: "stored failure".to_string(),
+                additional_details: Some("stored details".to_string()),
+            }),
+            started_at: Some(1_700_000_000),
+            completed_at: Some(1_700_000_001),
+            duration_ms: Some(1_000),
+        };
+
+        let actual =
+            api_turn_from_stored_turn(stored, TurnItemsView::Summary).expect("convert stored turn");
+
+        assert_eq!(
+            actual,
+            Turn {
+                id: "turn-1".to_string(),
+                items: projected_items,
+                items_view: TurnItemsView::Summary,
+                status: TurnStatus::Failed,
+                error: Some(codex_app_server_protocol::TurnError {
+                    message: "stored failure".to_string(),
+                    codex_error_info: None,
+                    additional_details: Some("stored details".to_string()),
+                }),
+                started_at: Some(1_700_000_000),
+                completed_at: Some(1_700_000_001),
+                duration_ms: Some(1_000),
+            }
+        );
+        assert_eq!(actual.items.len(), 2);
+        let [
+            ThreadItem::UserMessage {
+                id: user_id,
+                content,
+                ..
+            },
+            ThreadItem::AgentMessage {
+                id: agent_id, text, ..
+            },
+        ] = actual.items.as_slice()
+        else {
+            panic!("summary projection must retain one user and one agent item");
+        };
+        assert!(!user_id.is_empty());
+        assert!(!agent_id.is_empty());
+        assert_ne!(user_id, agent_id);
+        assert_eq!(
+            content,
+            &vec![V2UserInput::Text {
+                text: "stored item".to_string(),
+                text_elements: Vec::new(),
+            }]
+        );
+        assert_eq!(text, "stored response");
+    }
+
+    #[test]
+    fn stored_turn_projection_rejects_mismatched_items_view() {
+        let metadata = Turn {
+            id: "turn-1".to_string(),
+            items: Vec::new(),
+            items_view: TurnItemsView::Full,
+            status: TurnStatus::Completed,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+        };
+        let stored = StoredTurn {
+            turn_id: metadata.id.clone(),
+            items: Vec::new(),
+            metadata_json: Some(serde_json::to_vec(&metadata).expect("serialize turn metadata")),
+            turn_created_at_ms: None,
+            items_view: StoreTurnItemsView::Full,
+            status: StoreTurnStatus::Completed,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+        };
+
+        assert!(api_turn_from_stored_turn(stored, TurnItemsView::Summary).is_err());
+    }
+
+    #[test]
     fn validate_dynamic_tools_rejects_empty_namespace() {
         let tools = vec![dynamic_tool(
             Some(""),
