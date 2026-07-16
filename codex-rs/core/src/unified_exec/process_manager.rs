@@ -36,8 +36,8 @@ use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::unified_exec::COMPLETION_CALLBACK_ARMED;
+use crate::unified_exec::COMPLETION_CALLBACK_CLAIMED;
 use crate::unified_exec::COMPLETION_CALLBACK_PENDING;
-use crate::unified_exec::COMPLETION_CALLBACK_SUPPRESSED;
 use crate::unified_exec::ExecCommandOnExit;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
@@ -211,6 +211,7 @@ struct PreparedProcessHandles {
     pause_state: Option<watch::Receiver<bool>>,
     session: Option<Arc<crate::session::session::Session>>,
     network_approval: Option<DeferredNetworkApproval>,
+    completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
     call_id: String,
     hook_command: String,
     process_id: i32,
@@ -227,7 +228,7 @@ impl Drop for InitialExecCommandGuard {
         self.active.store(false, Ordering::Release);
         let _ = self.completion_callback_state.compare_exchange(
             COMPLETION_CALLBACK_PENDING,
-            COMPLETION_CALLBACK_SUPPRESSED,
+            COMPLETION_CALLBACK_CLAIMED,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -692,6 +693,7 @@ impl UnifiedExecProcessManager {
             pause_state,
             session,
             network_approval,
+            completion_callback_state,
             call_id,
             hook_command,
             process_id,
@@ -818,6 +820,14 @@ impl UnifiedExecProcessManager {
                 }
             }
         };
+        if process_id.is_none() {
+            let _ = completion_callback_state.compare_exchange(
+                COMPLETION_CALLBACK_ARMED,
+                COMPLETION_CALLBACK_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
 
         let response = ExecCommandToolOutput {
             event_call_id,
@@ -895,6 +905,7 @@ impl UnifiedExecProcessManager {
             pause_state,
             session,
             network_approval: entry.network_approval.clone(),
+            completion_callback_state: Arc::clone(&entry.completion_callback_state),
             call_id: entry.call_id.clone(),
             hook_command: entry.hook_command.clone(),
             process_id: entry.process_id,
@@ -926,6 +937,7 @@ impl UnifiedExecProcessManager {
             process_id,
             cwd: cwd.clone(),
             initial_exec_command_active,
+            completion_callback_state: Arc::clone(&completion_callback_state),
             hook_command,
             tty,
             network_approval,
@@ -958,7 +970,8 @@ impl UnifiedExecProcessManager {
             on_exit,
             callback_command,
             completion_callback_state,
-        );
+        )
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]

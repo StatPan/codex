@@ -74,7 +74,7 @@ pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_TOKENS: usize = UNIFIED_EXEC_OUTPUT_MAX
 pub(crate) const MAX_UNIFIED_EXEC_PROCESSES: usize = 64;
 pub(crate) const COMPLETION_CALLBACK_PENDING: u8 = 0;
 pub(crate) const COMPLETION_CALLBACK_ARMED: u8 = 1;
-pub(crate) const COMPLETION_CALLBACK_SUPPRESSED: u8 = 2;
+pub(crate) const COMPLETION_CALLBACK_CLAIMED: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +171,7 @@ struct ProcessEntry {
     process_id: i32,
     cwd: PathUri,
     initial_exec_command_active: Arc<std::sync::atomic::AtomicBool>,
+    completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
     hook_command: String,
     tty: bool,
     network_approval: Option<DeferredNetworkApproval>,
