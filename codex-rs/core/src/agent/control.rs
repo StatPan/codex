@@ -1,6 +1,7 @@
 use crate::agent::AgentStatus;
 use crate::agent::registry::AgentMetadata;
 use crate::agent::registry::AgentRegistry;
+use crate::agent::registry::CompletionCallback;
 use crate::agent::role::DEFAULT_ROLE_NAME;
 use crate::agent::role::resolve_role_config;
 use crate::agent::status::is_final;
@@ -279,6 +280,74 @@ impl AgentControl {
         self.state
             .agent_metadata_for_thread(agent_id)
             .ok_or(CodexErr::ThreadNotFound(agent_id))
+    }
+
+    pub(crate) fn register_completion_callback(
+        &self,
+        owner_thread_id: ThreadId,
+        target_thread_ids: &[ThreadId],
+    ) -> CodexResult<()> {
+        self.state
+            .register_completion_callback(owner_thread_id, target_thread_ids)
+    }
+
+    pub(crate) fn take_completion_callback(
+        &self,
+        target_thread_id: ThreadId,
+    ) -> Option<CompletionCallback> {
+        self.state.take_completion_callback(target_thread_id)
+    }
+
+    pub(crate) async fn deliver_completion_callback(
+        &self,
+        target_thread_id: ThreadId,
+        status: &AgentStatus,
+        callback: CompletionCallback,
+    ) -> CodexResult<()> {
+        let sender = self.ensure_agent_known(target_thread_id)?;
+        let sender_path = sender
+            .agent_path
+            .ok_or(CodexErr::ThreadNotFound(target_thread_id))?;
+        let owner_thread_id = callback
+            .owner
+            .agent_id
+            .ok_or(CodexErr::ThreadNotFound(target_thread_id))?;
+        let owner_path = callback
+            .owner
+            .agent_path
+            .ok_or(CodexErr::ThreadNotFound(owner_thread_id))?;
+        let Some(message) =
+            format_inter_agent_completion_message(owner_path.clone(), sender_path.clone(), status)
+        else {
+            return Ok(());
+        };
+        let communication = InterAgentCommunication::new(
+            sender_path,
+            owner_path,
+            Vec::new(),
+            message,
+            /*trigger_turn*/ true,
+        );
+        let context = AgentCommunicationContext::new(
+            crate::agent_communication::AgentCommunicationKind::Result,
+            target_thread_id,
+        );
+        self.send_inter_agent_communication(owner_thread_id, communication, context)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn deliver_completion_callback_if_registered(
+        &self,
+        target_thread_id: ThreadId,
+        status: &AgentStatus,
+    ) -> CodexResult<bool> {
+        let Some(callback) = self.take_completion_callback(target_thread_id) else {
+            return Ok(false);
+        };
+        self.deliver_completion_callback(target_thread_id, status, callback)
+            .await?;
+        Ok(true)
     }
 
     pub(crate) async fn list_live_agent_subtree_thread_ids(

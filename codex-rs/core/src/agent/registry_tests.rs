@@ -160,6 +160,37 @@ fn release_is_idempotent_for_registered_threads() {
 }
 
 #[test]
+fn completion_callback_group_is_consumed_by_first_target() {
+    let registry = AgentRegistry::default();
+    let owner_thread_id = ThreadId::new();
+    registry.register_root_thread(owner_thread_id);
+    let first_target = ThreadId::new();
+    let second_target = ThreadId::new();
+    registry.register_spawned_thread(AgentMetadata {
+        agent_id: Some(first_target),
+        agent_path: Some(agent_path("/root/first")),
+        ..Default::default()
+    });
+    registry.register_spawned_thread(AgentMetadata {
+        agent_id: Some(second_target),
+        agent_path: Some(agent_path("/root/second")),
+        ..Default::default()
+    });
+
+    registry
+        .register_completion_callback(owner_thread_id, &[first_target, second_target])
+        .expect("register completion callback");
+
+    assert_eq!(
+        registry
+            .take_completion_callback(first_target)
+            .and_then(|callback| callback.owner.agent_id),
+        Some(owner_thread_id)
+    );
+    assert!(registry.take_completion_callback(second_target).is_none());
+}
+
+#[test]
 fn failed_spawn_keeps_nickname_marked_used() {
     let registry = Arc::new(AgentRegistry::default());
     let mut reservation = registry

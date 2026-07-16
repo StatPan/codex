@@ -1831,6 +1831,28 @@ impl Session {
         child_agent_path: &codex_protocol::AgentPath,
         status: AgentStatus,
     ) {
+        let callback = self
+            .services
+            .agent_control
+            .take_completion_callback(self.thread_id);
+        let callback_owner_thread_id = callback
+            .as_ref()
+            .and_then(|callback| callback.owner.agent_id);
+        let wake_parent = callback_owner_thread_id == Some(parent_thread_id);
+        if let Some(callback) = callback
+            && !wake_parent
+            && let Err(err) = self
+                .services
+                .agent_control
+                .deliver_completion_callback(self.thread_id, &status, callback)
+                .await
+        {
+            debug!(
+                "failed to deliver completion callback for {}: {err}",
+                self.thread_id
+            );
+        }
+
         let Some(parent_agent_path) = child_agent_path
             .as_str()
             .rsplit_once('/')
@@ -1858,7 +1880,7 @@ impl Session {
             parent_agent_path,
             Vec::new(),
             message,
-            /*trigger_turn*/ false,
+            /*trigger_turn*/ wake_parent,
         );
         let context =
             AgentCommunicationContext::new(AgentCommunicationKind::Result, self.thread_id);
