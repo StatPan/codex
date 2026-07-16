@@ -20,6 +20,7 @@ use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::ev_tool_search_call;
@@ -1425,7 +1426,7 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_agent_v2_completion_callback_starts_one_idle_continuation() -> Result<()> {
-    const WAIT_CALLBACK_CALL_ID: &str = "wait-callback-call";
+    const REGISTER_CALLBACK_CALL_ID: &str = "register-callback-call";
 
     let server = start_mock_server().await;
     let spawn_args = serde_json::to_string(&json!({
@@ -1458,21 +1459,17 @@ async fn multi_agent_v2_completion_callback_starts_one_idle_continuation() -> Re
         .set_delay(Duration::from_secs(1)),
     )
     .await;
-    let callback_args = serde_json::to_string(&json!({
-        "mode": "callback",
-        "targets": ["worker"],
-    }))?;
+    let callback_args = serde_json::to_string(&json!({"targets": ["worker"]}))?;
     mount_sse_once_match(
         &server,
         |req: &wiremock::Request| {
-            body_contains(req, SPAWN_CALL_ID) && !body_contains(req, WAIT_CALLBACK_CALL_ID)
+            body_contains(req, SPAWN_CALL_ID) && !body_contains(req, REGISTER_CALLBACK_CALL_ID)
         },
         sse(vec![
             ev_response_created("resp-parent-2"),
-            ev_function_call_with_namespace(
-                WAIT_CALLBACK_CALL_ID,
-                MULTI_AGENT_V2_NAMESPACE,
-                "wait_agent",
+            ev_function_call(
+                REGISTER_CALLBACK_CALL_ID,
+                "register_completion_callback",
                 &callback_args,
             ),
             ev_completed("resp-parent-2"),
@@ -1482,7 +1479,7 @@ async fn multi_agent_v2_completion_callback_starts_one_idle_continuation() -> Re
     mount_sse_once_match(
         &server,
         |req: &wiremock::Request| {
-            body_contains(req, WAIT_CALLBACK_CALL_ID)
+            body_contains(req, REGISTER_CALLBACK_CALL_ID)
                 && !body_contains(req, "Message Type: FINAL_ANSWER")
         },
         sse(vec![

@@ -1,5 +1,4 @@
 use super::*;
-use crate::agent::status::is_final;
 use crate::session::InputQueueActivity;
 use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v2;
@@ -48,108 +47,6 @@ impl Handler {
         } = invocation;
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
-        let mode = args.mode.unwrap_or(WaitMode::Block);
-        if mode == WaitMode::Callback {
-            if args.timeout_ms.is_some() {
-                return Err(FunctionCallError::RespondToModel(
-                    "timeout_ms cannot be used in callback mode".to_string(),
-                ));
-            }
-            let targets = args.targets.ok_or_else(|| {
-                FunctionCallError::RespondToModel(
-                    "targets is required in callback mode".to_string(),
-                )
-            })?;
-            if targets.is_empty() {
-                return Err(FunctionCallError::RespondToModel(
-                    "targets must not be empty in callback mode".to_string(),
-                ));
-            }
-            let mut target_thread_ids = Vec::with_capacity(targets.len());
-            for target in targets {
-                let target_thread_id = resolve_agent_target(&session, &turn, &target).await?;
-                if target_thread_id == session.thread_id {
-                    return Err(FunctionCallError::RespondToModel(
-                        "an agent cannot register a completion callback for itself".to_string(),
-                    ));
-                }
-                if !target_thread_ids.contains(&target_thread_id) {
-                    target_thread_ids.push(target_thread_id);
-                }
-            }
-            session
-                .services
-                .agent_control
-                .register_completion_callback(session.thread_id, &target_thread_ids)
-                .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
-
-            session
-                .emit_turn_item_started(
-                    &turn,
-                    &TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                        id: call_id.clone(),
-                        tool: CollabAgentTool::Wait,
-                        status: CollabAgentToolCallStatus::InProgress,
-                        sender_thread_id: session.thread_id,
-                        receiver_thread_ids: target_thread_ids.clone(),
-                        receiver_agents: Vec::new(),
-                        prompt: None,
-                        model: None,
-                        reasoning_effort: None,
-                        agents_states: Default::default(),
-                    }),
-                )
-                .await;
-
-            for target_thread_id in &target_thread_ids {
-                let status = session
-                    .services
-                    .agent_control
-                    .get_status(*target_thread_id)
-                    .await;
-                if is_final(&status)
-                    && session
-                        .services
-                        .agent_control
-                        .deliver_completion_callback_if_registered(*target_thread_id, &status)
-                        .await
-                        .map_err(|err| collab_agent_error(*target_thread_id, err))?
-                {
-                    break;
-                }
-            }
-
-            session
-                .emit_turn_item_completed(
-                    &turn,
-                    TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                        id: call_id,
-                        tool: CollabAgentTool::Wait,
-                        status: CollabAgentToolCallStatus::Completed,
-                        sender_thread_id: session.thread_id,
-                        receiver_thread_ids: target_thread_ids.clone(),
-                        receiver_agents: Vec::new(),
-                        prompt: None,
-                        model: None,
-                        reasoning_effort: None,
-                        agents_states: HashMap::new(),
-                    }),
-                )
-                .await;
-
-            return Ok(boxed_tool_output(WaitAgentResult {
-                message: format!(
-                    "Completion callback registered for {} agent(s).",
-                    target_thread_ids.len()
-                ),
-                timed_out: false,
-            }));
-        }
-        if args.targets.is_some() {
-            return Err(FunctionCallError::RespondToModel(
-                "targets can only be used in callback mode".to_string(),
-            ));
-        }
         let min_timeout_ms = turn.config.multi_agent_v2.min_wait_timeout_ms;
         let max_timeout_ms = turn.config.multi_agent_v2.max_wait_timeout_ms;
         let default_timeout_ms = turn.config.multi_agent_v2.default_wait_timeout_ms;
@@ -231,15 +128,6 @@ impl CoreToolRuntime for Handler {
 #[serde(deny_unknown_fields)]
 struct WaitArgs {
     timeout_ms: Option<i64>,
-    mode: Option<WaitMode>,
-    targets: Option<Vec<String>>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum WaitMode {
-    Block,
-    Callback,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
