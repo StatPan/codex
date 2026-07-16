@@ -7,9 +7,9 @@ use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio::time::Sleep;
 
-use super::COMPLETION_CALLBACK_ARMED;
-use super::COMPLETION_CALLBACK_CLAIMED;
-use super::COMPLETION_CALLBACK_PENDING;
+use super::COMPLETION_DELIVERY_ARMED;
+use super::COMPLETION_DELIVERY_CLAIMED;
+use super::COMPLETION_DELIVERY_PENDING;
 use super::ExecCommandOnExit;
 use super::UnifiedExecContext;
 use super::process::UnifiedExecProcess;
@@ -29,7 +29,6 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::ExecOutputStream;
-use codex_protocol::protocol::InterAgentCommunication;
 use codex_utils_path_uri::PathUri;
 
 pub(crate) const TRAILING_OUTPUT_GRACE: Duration = Duration::from_millis(100);
@@ -124,7 +123,7 @@ pub(crate) async fn spawn_exit_watcher(
     started_at: Instant,
     on_exit: ExecCommandOnExit,
     callback_command: String,
-    completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
+    completion_delivery_state: Arc<std::sync::atomic::AtomicU8>,
 ) {
     let exit_token = process.cancellation_token();
     let output_drained = process.output_drained_notify();
@@ -186,43 +185,37 @@ pub(crate) async fn spawn_exit_watcher(
         }
 
         if on_exit == ExecCommandOnExit::Wake {
-            while completion_callback_state.load(Ordering::Acquire) == COMPLETION_CALLBACK_PENDING {
+            while completion_delivery_state.load(Ordering::Acquire)
+                == COMPLETION_DELIVERY_PENDING
+            {
                 tokio::task::yield_now().await;
             }
             if let Some(turn_done) = turn_done {
                 turn_done.await;
             }
-            if completion_callback_state
+            if completion_delivery_state
                 .compare_exchange(
-                    COMPLETION_CALLBACK_ARMED,
-                    COMPLETION_CALLBACK_CLAIMED,
+                    COMPLETION_DELIVERY_ARMED,
+                    COMPLETION_DELIVERY_CLAIMED,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
                 .is_ok()
             {
-                let agent_path = turn_ref
-                    .session_source
-                    .get_agent_path()
-                    .unwrap_or_else(codex_protocol::AgentPath::root);
-                let message = BackgroundExecCompletion::new(
+                let notification = ContextualUserFragment::into(BackgroundExecCompletion::new(
                     process_id,
                     callback_command,
                     exit_code,
                     callback_output,
-                )
-                .render();
-                session_ref
-                    .input_queue
-                    .enqueue_mailbox_communication(InterAgentCommunication::new(
-                        agent_path.clone(),
-                        agent_path,
-                        Vec::new(),
-                        message,
-                        /*trigger_turn*/ true,
-                    ))
-                    .await;
-                session_ref.maybe_start_turn_for_pending_work().await;
+                ));
+                if let Err(rejection) = session_ref
+                    .try_start_turn_if_idle(vec![notification])
+                    .await
+                {
+                    session_ref
+                        .inject_no_new_turn(rejection.into_input(), /*current_turn_context*/ None)
+                        .await;
+                }
             }
         }
     });

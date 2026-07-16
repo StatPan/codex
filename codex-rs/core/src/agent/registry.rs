@@ -28,21 +28,8 @@ pub(crate) struct AgentRegistry {
 #[derive(Default)]
 struct ActiveAgents {
     agent_tree: HashMap<String, AgentMetadata>,
-    completion_callbacks: HashMap<ThreadId, RegisteredCompletionCallback>,
-    next_completion_callback_group_id: u64,
     used_agent_nicknames: HashSet<String>,
     nickname_reset_count: usize,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CompletionCallback {
-    pub(crate) owner: AgentMetadata,
-}
-
-#[derive(Clone, Debug)]
-struct RegisteredCompletionCallback {
-    group_id: u64,
-    callback: CompletionCallback,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,68 +149,6 @@ impl AgentRegistry {
             .values()
             .find(|metadata| metadata.agent_id == Some(thread_id))
             .cloned()
-    }
-
-    pub(crate) fn register_completion_callback(
-        &self,
-        owner_thread_id: ThreadId,
-        target_thread_ids: &[ThreadId],
-    ) -> Result<()> {
-        let mut active_agents = self
-            .active_agents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let owner = active_agents
-            .agent_tree
-            .values()
-            .find(|metadata| metadata.agent_id == Some(owner_thread_id))
-            .cloned()
-            .ok_or(CodexErr::ThreadNotFound(owner_thread_id))?;
-        if let Some(target_thread_id) = target_thread_ids
-            .iter()
-            .find(|target_thread_id| {
-                active_agents
-                    .completion_callbacks
-                    .contains_key(target_thread_id)
-            })
-            .copied()
-        {
-            return Err(CodexErr::UnsupportedOperation(format!(
-                "agent `{target_thread_id}` already has a completion callback"
-            )));
-        }
-
-        let group_id = active_agents.next_completion_callback_group_id;
-        active_agents.next_completion_callback_group_id = group_id.wrapping_add(1);
-        for target_thread_id in target_thread_ids {
-            active_agents.completion_callbacks.insert(
-                *target_thread_id,
-                RegisteredCompletionCallback {
-                    group_id,
-                    callback: CompletionCallback {
-                        owner: owner.clone(),
-                    },
-                },
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn take_completion_callback(
-        &self,
-        target_thread_id: ThreadId,
-    ) -> Option<CompletionCallback> {
-        let mut active_agents = self
-            .active_agents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let registered = active_agents
-            .completion_callbacks
-            .remove(&target_thread_id)?;
-        active_agents
-            .completion_callbacks
-            .retain(|_, candidate| candidate.group_id != registered.group_id);
-        Some(registered.callback)
     }
 
     pub(crate) fn live_agents(&self) -> Vec<AgentMetadata> {

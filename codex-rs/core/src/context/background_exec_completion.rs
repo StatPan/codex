@@ -1,7 +1,5 @@
-use codex_utils_output_truncation::TruncationPolicy;
-use codex_utils_output_truncation::truncate_text;
-
 use super::ContextualUserFragment;
+use super::bounded_text::truncate_json_string;
 
 const COMMAND_MAX_TOKENS: usize = 100;
 const OUTPUT_MAX_TOKENS: usize = 700;
@@ -47,8 +45,8 @@ impl ContextualUserFragment for BackgroundExecCompletion {
     }
 
     fn body(&self) -> String {
-        let command = truncate_text(&self.command, TruncationPolicy::Tokens(COMMAND_MAX_TOKENS));
-        let output = truncate_text(&self.output, TruncationPolicy::Tokens(OUTPUT_MAX_TOKENS));
+        let command = truncate_json_string(&self.command, COMMAND_MAX_TOKENS);
+        let output = truncate_json_string(&self.output, OUTPUT_MAX_TOKENS);
         format!(
             "\n{}\n",
             serde_json::json!({

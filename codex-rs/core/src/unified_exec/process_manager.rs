@@ -35,9 +35,9 @@ use crate::tools::runtimes::unified_exec::UnifiedExecRuntime;
 use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
-use crate::unified_exec::COMPLETION_CALLBACK_ARMED;
-use crate::unified_exec::COMPLETION_CALLBACK_CLAIMED;
-use crate::unified_exec::COMPLETION_CALLBACK_PENDING;
+use crate::unified_exec::COMPLETION_DELIVERY_ARMED;
+use crate::unified_exec::COMPLETION_DELIVERY_CLAIMED;
+use crate::unified_exec::COMPLETION_DELIVERY_PENDING;
 use crate::unified_exec::ExecCommandOnExit;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
@@ -211,7 +211,7 @@ struct PreparedProcessHandles {
     pause_state: Option<watch::Receiver<bool>>,
     session: Option<Arc<crate::session::session::Session>>,
     network_approval: Option<DeferredNetworkApproval>,
-    completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
+    completion_delivery_state: Arc<std::sync::atomic::AtomicU8>,
     call_id: String,
     hook_command: String,
     process_id: i32,
@@ -220,15 +220,15 @@ struct PreparedProcessHandles {
 
 struct InitialExecCommandGuard {
     active: Arc<AtomicBool>,
-    completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
+    completion_delivery_state: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Drop for InitialExecCommandGuard {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
-        let _ = self.completion_callback_state.compare_exchange(
-            COMPLETION_CALLBACK_PENDING,
-            COMPLETION_CALLBACK_CLAIMED,
+        let _ = self.completion_delivery_state.compare_exchange(
+            COMPLETION_DELIVERY_PENDING,
+            COMPLETION_DELIVERY_CLAIMED,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -462,8 +462,8 @@ impl UnifiedExecProcessManager {
 
         start_streaming_output(&process, context, Arc::clone(&transcript));
         let start = Instant::now();
-        let completion_callback_state = Arc::new(std::sync::atomic::AtomicU8::new(
-            COMPLETION_CALLBACK_PENDING,
+        let completion_delivery_state = Arc::new(std::sync::atomic::AtomicU8::new(
+            COMPLETION_DELIVERY_PENDING,
         ));
         // Persist live sessions before the initial yield wait so interrupting the
         // turn cannot drop the last Arc and terminate the background process.
@@ -483,12 +483,12 @@ impl UnifiedExecProcessManager {
                 deferred_network_approval.clone(),
                 Arc::clone(&transcript),
                 Arc::clone(&initial_exec_command_active),
-                Arc::clone(&completion_callback_state),
+                Arc::clone(&completion_delivery_state),
             )
             .await;
             Some(InitialExecCommandGuard {
                 active: initial_exec_command_active,
-                completion_callback_state: Arc::clone(&completion_callback_state),
+                completion_delivery_state: Arc::clone(&completion_delivery_state),
             })
         } else {
             None
@@ -581,8 +581,8 @@ impl UnifiedExecProcessManager {
                     ..
                 } => {
                     if request.on_exit == ExecCommandOnExit::Wake {
-                        completion_callback_state
-                            .store(COMPLETION_CALLBACK_ARMED, Ordering::Release);
+                        completion_delivery_state
+                            .store(COMPLETION_DELIVERY_ARMED, Ordering::Release);
                     }
                     (Some(process_id), exit_code)
                 }
@@ -693,7 +693,7 @@ impl UnifiedExecProcessManager {
             pause_state,
             session,
             network_approval,
-            completion_callback_state,
+            completion_delivery_state,
             call_id,
             hook_command,
             process_id,
@@ -821,9 +821,9 @@ impl UnifiedExecProcessManager {
             }
         };
         if process_id.is_none() {
-            let _ = completion_callback_state.compare_exchange(
-                COMPLETION_CALLBACK_ARMED,
-                COMPLETION_CALLBACK_CLAIMED,
+            let _ = completion_delivery_state.compare_exchange(
+                COMPLETION_DELIVERY_ARMED,
+                COMPLETION_DELIVERY_CLAIMED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
@@ -905,7 +905,7 @@ impl UnifiedExecProcessManager {
             pause_state,
             session,
             network_approval: entry.network_approval.clone(),
-            completion_callback_state: Arc::clone(&entry.completion_callback_state),
+            completion_delivery_state: Arc::clone(&entry.completion_delivery_state),
             call_id: entry.call_id.clone(),
             hook_command: entry.hook_command.clone(),
             process_id: entry.process_id,
@@ -928,7 +928,7 @@ impl UnifiedExecProcessManager {
         network_approval: Option<DeferredNetworkApproval>,
         transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
         initial_exec_command_active: Arc<AtomicBool>,
-        completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
+        completion_delivery_state: Arc<std::sync::atomic::AtomicU8>,
     ) {
         let callback_command = hook_command.clone();
         let entry = ProcessEntry {
@@ -937,7 +937,7 @@ impl UnifiedExecProcessManager {
             process_id,
             cwd: cwd.clone(),
             initial_exec_command_active,
-            completion_callback_state: Arc::clone(&completion_callback_state),
+            completion_delivery_state: Arc::clone(&completion_delivery_state),
             hook_command,
             tty,
             network_approval,
@@ -969,7 +969,7 @@ impl UnifiedExecProcessManager {
             started_at,
             on_exit,
             callback_command,
-            completion_callback_state,
+            completion_delivery_state,
         )
         .await;
     }

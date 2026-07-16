@@ -1,6 +1,9 @@
 use codex_protocol::protocol::AgentStatus;
-
 use super::ContextualUserFragment;
+use super::bounded_text::truncate_json_string;
+
+const AGENT_REFERENCE_MAX_TOKENS: usize = 100;
+const STATUS_PAYLOAD_MAX_TOKENS: usize = 800;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SubagentNotification {
@@ -31,12 +34,33 @@ impl ContextualUserFragment for SubagentNotification {
     }
 
     fn body(&self) -> String {
+        let agent_reference =
+            truncate_json_string(&self.agent_reference, AGENT_REFERENCE_MAX_TOKENS);
+        let status = match &self.status {
+            AgentStatus::Completed(Some(message)) => AgentStatus::Completed(Some(
+                truncate_json_string(message, STATUS_PAYLOAD_MAX_TOKENS),
+            )),
+            AgentStatus::Errored(error) => AgentStatus::Errored(truncate_json_string(
+                error,
+                STATUS_PAYLOAD_MAX_TOKENS,
+            )),
+            AgentStatus::Completed(None) => AgentStatus::Completed(None),
+            AgentStatus::PendingInit => AgentStatus::PendingInit,
+            AgentStatus::Running => AgentStatus::Running,
+            AgentStatus::Interrupted => AgentStatus::Interrupted,
+            AgentStatus::Shutdown => AgentStatus::Shutdown,
+            AgentStatus::NotFound => AgentStatus::NotFound,
+        };
         format!(
             "\n{}\n",
             serde_json::json!({
-                "agent_path": &self.agent_reference,
-                "status": &self.status,
+                "agent_path": agent_reference,
+                "status": status,
             })
         )
     }
 }
+
+#[cfg(test)]
+#[path = "subagent_notification_tests.rs"]
+mod tests;

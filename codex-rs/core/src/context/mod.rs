@@ -5,6 +5,7 @@ mod apps_instructions;
 mod available_plugins_instructions;
 mod available_skills_instructions;
 mod background_exec_completion;
+mod bounded_text;
 mod collaboration_mode_instructions;
 mod contextual_user_message;
 mod current_time_reminder;

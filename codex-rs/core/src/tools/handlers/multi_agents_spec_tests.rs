@@ -424,31 +424,6 @@ fn wait_agent_tool_v2_uses_timeout_only_summary_output() {
 }
 
 #[test]
-fn register_completion_callback_tool_requires_targets() {
-    let ToolSpec::Function(ResponsesApiTool {
-        name,
-        parameters,
-        output_schema,
-        ..
-    }) = create_register_completion_callback_tool_v2()
-    else {
-        panic!("register_completion_callback should be a function tool");
-    };
-    assert_eq!(name, "register_completion_callback");
-    assert_eq!(
-        parameters.schema_type,
-        Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Object))
-    );
-    let properties = parameters
-        .properties
-        .as_ref()
-        .expect("register_completion_callback should use object params");
-    assert_eq!(properties.keys().collect::<Vec<_>>(), vec!["targets"]);
-    assert_eq!(parameters.required, Some(vec!["targets".to_string()]));
-    assert_eq!(output_schema, None);
-}
-
-#[test]
 fn list_agents_tool_includes_path_prefix_and_agent_fields() {
     let ToolSpec::Function(ResponsesApiTool {
         parameters,

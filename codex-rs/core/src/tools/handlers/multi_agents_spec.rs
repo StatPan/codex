@@ -294,32 +294,6 @@ pub fn create_wait_agent_tool_v2(options: WaitAgentTimeoutOptions) -> ToolSpec {
     })
 }
 
-pub fn create_register_completion_callback_tool_v2() -> ToolSpec {
-    let properties = BTreeMap::from([(
-        "targets".to_string(),
-        JsonSchema::array(
-            JsonSchema::string(/*description*/ None),
-            Some(
-                "Agent paths to watch. The first final status consumes the grouped callback."
-                    .to_string(),
-            ),
-        ),
-    )]);
-    ToolSpec::Function(ResponsesApiTool {
-        name: "register_completion_callback".to_string(),
-        description: "Register a one-shot completion callback and return immediately. The first target to reach a final status queues its completion for this thread and starts one continuation when the thread is idle."
-            .to_string(),
-        strict: false,
-        defer_loading: None,
-        parameters: JsonSchema::object(
-            properties,
-            Some(vec!["targets".to_string()]),
-            Some(false.into()),
-        ),
-        output_schema: None,
-    })
-}
-
 pub fn create_list_agents_tool() -> ToolSpec {
     let properties = BTreeMap::from([(
         "path_prefix".to_string(),

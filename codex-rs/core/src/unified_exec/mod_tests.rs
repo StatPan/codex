@@ -133,8 +133,8 @@ async fn exec_command_with_tty(
             process_id,
             cwd: cwd.clone().into(),
             initial_exec_command_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            completion_callback_state: Arc::new(std::sync::atomic::AtomicU8::new(
-                COMPLETION_CALLBACK_CLAIMED,
+            completion_delivery_state: Arc::new(std::sync::atomic::AtomicU8::new(
+                COMPLETION_DELIVERY_CLAIMED,
             )),
             hook_command: cmd.to_string(),
             tty,
@@ -679,8 +679,8 @@ async fn terminating_initial_exec_command_rechecks_initial_response_state() -> a
             process_id,
             cwd: cwd.into(),
             initial_exec_command_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            completion_callback_state: Arc::new(std::sync::atomic::AtomicU8::new(
-                COMPLETION_CALLBACK_CLAIMED,
+            completion_delivery_state: Arc::new(std::sync::atomic::AtomicU8::new(
+                COMPLETION_DELIVERY_CLAIMED,
             )),
             hook_command: "sleep 60".to_string(),
             tty: true,
@@ -755,8 +755,8 @@ async fn terminating_during_stdin_poll_returns_exited_response() -> anyhow::Resu
             process_id,
             cwd: cwd.into(),
             initial_exec_command_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            completion_callback_state: Arc::new(std::sync::atomic::AtomicU8::new(
-                COMPLETION_CALLBACK_CLAIMED,
+            completion_delivery_state: Arc::new(std::sync::atomic::AtomicU8::new(
+                COMPLETION_DELIVERY_CLAIMED,
             )),
             hook_command: "sleep 60".to_string(),
             tty: true,

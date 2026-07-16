@@ -20,6 +20,7 @@ use codex_protocol::user_input::UserInput;
 use codex_utils_output_truncation::approx_tokens_from_byte_count;
 use codex_utils_path_uri::PathUri;
 use core_test_support::TempDirExt;
+use core_test_support::TestTargetOs;
 use core_test_support::assert_regex_match;
 use core_test_support::managed_network_requirements_loader;
 use core_test_support::process::process_is_alive;
@@ -41,6 +42,7 @@ use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::TestCodexHarness;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
+use core_test_support::test_target_os;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_event_with_timeout;
@@ -51,6 +53,43 @@ use serde_json::json;
 use tokio::time::Duration;
 
 const UNIFIED_EXEC_LAGGED_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn build_completion_wake_test(server: &wiremock::MockServer) -> Result<TestCodex> {
+    test_codex()
+        .with_config(|config| {
+            config.use_experimental_unified_exec_tool = true;
+            config
+                .features
+                .enable(Feature::UnifiedExec)
+                .expect("test config should allow feature update");
+        })
+        .build_with_auto_env(server)
+        .await
+}
+
+fn completion_command_args(marker: &str, delay_ms: u64, yield_time_ms: u64) -> Value {
+    let (shell, delay, output) = match test_target_os() {
+        TestTargetOs::Linux | TestTargetOs::MacOs => (
+            "bash",
+            (delay_ms > 0).then(|| {
+                format!("sleep {}.{:03}; ", delay_ms / 1_000, delay_ms % 1_000)
+            }),
+            format!("printf %s '{marker}'"),
+        ),
+        TestTargetOs::Windows => (
+            "powershell",
+            (delay_ms > 0).then(|| format!("Start-Sleep -Milliseconds {delay_ms}; ")),
+            format!("[Console]::Write('{marker}')"),
+        ),
+    };
+    json!({
+        "cmd": format!("{}{output}", delay.unwrap_or_default()),
+        "shell": shell,
+        "login": false,
+        "yield_time_ms": yield_time_ms,
+        "on_exit": "wake",
+    })
+}
 
 fn extract_output_text(item: &Value) -> Option<&str> {
     item.get("output").and_then(|value| match value {
@@ -818,25 +857,13 @@ async fn unified_exec_full_lifecycle_with_background_end_event() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_exec_on_exit_wake_starts_idle_continuation() -> Result<()> {
-    skip_if_target_windows!(Ok(()), "uses a POSIX-only command fixture");
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
 
     let server = start_mock_server().await;
-    let mut builder = test_codex().with_config(|config| {
-        config.use_experimental_unified_exec_tool = true;
-        config
-            .features
-            .enable(Feature::UnifiedExec)
-            .expect("test config should allow feature update");
-    });
-    let test = builder.build_with_auto_env(&server).await?;
+    let test = build_completion_wake_test(&server).await?;
     let call_id = "uexec-on-exit-wake";
-    let args = json!({
-        "cmd": "sleep 1; printf 'BACKGROUND-CALLBACK-DONE'",
-        "yield_time_ms": 250,
-        "on_exit": "wake",
-    });
+    let args = completion_command_args("BACKGROUND-CALLBACK-DONE", 1_000, 250);
     let response_mock = mount_sse_sequence(
         &server,
         vec![
@@ -866,39 +893,44 @@ async fn unified_exec_on_exit_wake_starts_idle_continuation() -> Result<()> {
     )
     .await?;
     wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::AgentMessage(message) if message.message == "continued automatically")
+        matches!(event, EventMsg::TurnComplete(event) if event.last_agent_message.as_deref() == Some("continued automatically"))
     })
     .await;
 
-    let callback_request = response_mock
-        .last_request()
-        .expect("automatic callback request");
-    assert!(callback_request.body_contains_text("<background_exec_completion>"));
-    assert!(callback_request.body_contains_text("BACKGROUND-CALLBACK-DONE"));
+    let requests = response_mock.requests();
+    let callback_requests = requests
+        .iter()
+        .filter(|request| request.body_contains_text("<background_exec_completion>"))
+        .collect::<Vec<_>>();
+    assert_eq!(callback_requests.len(), 1);
+    let callback_request = callback_requests[0];
+    let user_messages = callback_request.message_input_texts("user");
+    assert_eq!(
+        user_messages.iter().any(|message| {
+            message.contains("<background_exec_completion>")
+                && message.contains("BACKGROUND-CALLBACK-DONE")
+        }),
+        true
+    );
+    assert_eq!(
+        callback_request
+            .message_input_texts("assistant")
+            .iter()
+            .any(|message| message.contains("<background_exec_completion>")),
+        false
+    );
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_stdin_claims_on_exit_wake_completion_in_current_turn() -> Result<()> {
-    skip_if_target_windows!(Ok(()), "uses a POSIX-only command fixture");
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
 
     let server = start_mock_server().await;
-    let mut builder = test_codex().with_config(|config| {
-        config.use_experimental_unified_exec_tool = true;
-        config
-            .features
-            .enable(Feature::UnifiedExec)
-            .expect("test config should allow feature update");
-    });
-    let test = builder.build_with_auto_env(&server).await?;
+    let test = build_completion_wake_test(&server).await?;
     let open_call_id = "uexec-on-exit-wake-claimed";
-    let open_args = json!({
-        "cmd": "sleep 0.2; printf 'BACKGROUND-CALLBACK-CLAIMED'",
-        "yield_time_ms": 10,
-        "on_exit": "wake",
-    });
+    let open_args = completion_command_args("BACKGROUND-CALLBACK-CLAIMED", 200, 10);
     let poll_call_id = "uexec-on-exit-wake-poll";
     let poll_args = json!({
         "chars": "",
@@ -941,14 +973,72 @@ async fn write_stdin_claims_on_exit_wake_completion_in_current_turn() -> Result<
         PermissionProfile::Disabled,
     )
     .await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(_))
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut saw_exec_end = false;
+    let mut saw_turn_complete = false;
+    while !saw_exec_end || !saw_turn_complete {
+        match test.codex.next_event().await?.msg {
+            EventMsg::ExecCommandEnd(event) if event.call_id == open_call_id => saw_exec_end = true,
+            EventMsg::TurnComplete(event)
+                if event.last_agent_message.as_deref()
+                    == Some("completion claimed in current turn") =>
+            {
+                saw_turn_complete = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), test.codex.next_event())
+            .await
+            .is_err(),
+        "claimed completion should not start another turn"
+    );
 
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.body_contains_text("<background_exec_completion>"))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_exit_wake_does_not_wake_for_foreground_completion() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let server = start_mock_server().await;
+    let test = build_completion_wake_test(&server).await?;
+    let call_id = "uexec-on-exit-foreground";
+    let args = completion_command_args("FOREGROUND-COMPLETION", 0, 1_000);
+    let response_mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-foreground-1"),
+                ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
+                ev_completed("resp-foreground-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-foreground-2"),
+                ev_assistant_message("msg-foreground-1", "foreground complete"),
+                ev_completed("resp-foreground-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    submit_unified_exec_turn(&test, "run a foreground command", PermissionProfile::Disabled)
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(event) if event.last_agent_message.as_deref() == Some("foreground complete"))
+    })
+    .await;
+
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), 2);
     assert!(
         requests
             .iter()

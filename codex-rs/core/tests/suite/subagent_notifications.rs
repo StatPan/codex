@@ -343,7 +343,7 @@ async fn wait_for_spawned_thread_id(test: &TestCodex) -> Result<String> {
 async fn wait_for_requests(
     mock: &core_test_support::responses::ResponseMock,
 ) -> Result<Vec<ResponsesRequest>> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let requests = mock.requests();
         if !requests.is_empty() {
@@ -354,6 +354,35 @@ async fn wait_for_requests(
         }
         sleep(Duration::from_millis(10)).await;
     }
+}
+
+async fn wait_for_matching_request(
+    mock: &core_test_support::responses::ResponseMock,
+    predicate: impl Fn(&ResponsesRequest) -> bool,
+) -> Result<ResponsesRequest> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(request) = mock.requests().into_iter().find(&predicate) {
+            return Ok(request);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("expected a matching request");
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn received_request_count(
+    server: &MockServer,
+    predicate: impl Fn(&wiremock::Request) -> bool,
+) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| predicate(request))
+        .count()
 }
 
 async fn setup_turn_one_with_spawned_child(
@@ -688,6 +717,16 @@ async fn subagent_stop_replaces_stop_and_skips_internal_subagents() -> Result<()
         ]),
     )
     .await;
+    let completion_followup = mount_sse_once_match(
+        &server,
+        |req: &wiremock::Request| body_contains(req, "<subagent_notification>"),
+        sse(vec![
+            ev_response_created("resp-completion-followup-1"),
+            ev_assistant_message("msg-completion-followup-1", "completion handled"),
+            ev_completed("resp-completion-followup-1"),
+        ]),
+    )
+    .await;
     let internal_request = mount_sse_once_match(
         &server,
         |req: &wiremock::Request| body_contains(req, INTERNAL_SUBAGENT_PROMPT),
@@ -721,6 +760,17 @@ async fn subagent_stop_replaces_stop_and_skips_internal_subagents() -> Result<()
     test.submit_turn(TURN_1_PROMPT).await?;
     let _ = wait_for_requests(&first_child_request).await?;
     let _ = wait_for_requests(&second_child_request).await?;
+    let _ = wait_for_requests(&completion_followup).await?;
+    wait_for_event_match(test.codex.as_ref(), |event| match event {
+        EventMsg::AgentMessage(message) if message.message == "completion handled" => Some(()),
+        _ => None,
+    })
+    .await;
+    wait_for_event_match(test.codex.as_ref(), |event| match event {
+        EventMsg::TurnComplete(_) => Some(()),
+        _ => None,
+    })
+    .await;
 
     let subagent_stop_inputs = wait_for_hook_log(
         test.codex_home_path(),
@@ -836,26 +886,86 @@ async fn subagent_stop_replaces_stop_and_skips_internal_subagents() -> Result<()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_notification_is_included_without_wait() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
     let server = start_mock_server().await;
-    let (test, _spawned_id) =
-        setup_turn_one_with_spawned_child(&server, /*child_response_delay*/ None).await?;
+    let (test, _spawned_id) = setup_turn_one_with_spawned_child(
+        &server,
+        /*child_response_delay*/ Some(Duration::from_secs(2)),
+    )
+    .await?;
 
+    mount_response_once_match(
+        &server,
+        |req: &wiremock::Request| {
+            body_contains(req, TURN_2_NO_WAIT_PROMPT)
+                && !body_contains(req, "<subagent_notification>")
+        },
+        sse_response(sse(vec![
+            ev_response_created("resp-turn2-list-1"),
+            ev_function_call("list-agents-call", "list_agents", "{}"),
+            ev_completed("resp-turn2-list-1"),
+        ]))
+        .set_delay(Duration::from_secs(4)),
+    )
+    .await;
     let turn2 = mount_sse_once_match(
         &server,
-        |req: &wiremock::Request| body_contains(req, TURN_2_NO_WAIT_PROMPT),
+        |req: &wiremock::Request| {
+            body_contains(req, TURN_2_NO_WAIT_PROMPT)
+                && body_contains(req, "<subagent_notification>")
+        },
         sse(vec![
-            ev_response_created("resp-turn2-1"),
-            ev_assistant_message("msg-turn2-1", "no wait path"),
-            ev_completed("resp-turn2-1"),
+            ev_response_created("resp-turn2-2"),
+            ev_assistant_message("msg-turn2-2", "no wait path"),
+            ev_completed("resp-turn2-2"),
         ]),
     )
     .await;
     test.submit_turn(TURN_2_NO_WAIT_PROMPT).await?;
 
     let turn2_requests = wait_for_requests(&turn2).await?;
-    assert!(turn2_requests.iter().any(has_subagent_notification));
+    assert_eq!(turn2_requests.iter().filter(|req| has_subagent_notification(req)).count(), 1);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_agent_v1_completion_starts_an_idle_continuation() -> Result<()> {
+    let server = start_mock_server().await;
+    let auto_follow_up = mount_sse_once_match(
+        &server,
+        |req: &wiremock::Request| body_contains(req, "<subagent_notification>"),
+        sse(vec![
+            ev_response_created("resp-auto-follow-up-1"),
+            ev_assistant_message("msg-auto-follow-up-1", "continued automatically"),
+            ev_completed("resp-auto-follow-up-1"),
+        ]),
+    )
+    .await;
+
+    let (test, _spawned_id) = setup_turn_one_with_spawned_child(
+        &server,
+        /*child_response_delay*/ Some(Duration::from_secs(5)),
+    )
+    .await?;
+
+    let request = wait_for_matching_request(&auto_follow_up, has_subagent_notification).await?;
+    assert_eq!(has_subagent_notification(&request), true);
+    wait_for_event_match(test.codex.as_ref(), |event| match event {
+        EventMsg::TurnComplete(event)
+            if event.last_agent_message.as_deref() == Some("continued automatically") =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        received_request_count(&server, |request| {
+            body_contains(request, "<subagent_notification>")
+        })
+        .await,
+        1
+    );
 
     Ok(())
 }
@@ -1283,11 +1393,20 @@ enum CompletionScenario {
     TerminalError,
 }
 
-#[test_case(CompletionScenario::Completed ; "completed")]
-#[test_case(CompletionScenario::TerminalError ; "terminal_error")]
+#[derive(Clone, Copy)]
+enum ParentCompletionState {
+    Busy,
+    Idle,
+}
+
+#[test_case(CompletionScenario::Completed, ParentCompletionState::Busy ; "completed_while_busy")]
+#[test_case(CompletionScenario::TerminalError, ParentCompletionState::Busy ; "terminal_error_while_busy")]
+#[test_case(CompletionScenario::Completed, ParentCompletionState::Idle ; "completed_while_idle")]
+#[test_case(CompletionScenario::TerminalError, ParentCompletionState::Idle ; "terminal_error_while_idle")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     scenario: CompletionScenario,
+    parent_state: ParentCompletionState,
 ) -> Result<()> {
     let server = start_mock_server().await;
     let spawn_args = serde_json::to_string(&json!({
@@ -1320,7 +1439,7 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     let child_request = mount_response_once_match(
         &server,
         |req: &wiremock::Request| request_has_input_type(req, "agent_message"),
-        sse_response(sse(child_events)).set_delay(Duration::from_secs(1)),
+        sse_response(sse(child_events)).set_delay(Duration::from_secs(5)),
     )
     .await;
     mount_sse_once_match(
@@ -1348,37 +1467,38 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     let notification = format!(
         "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\n{payload}"
     );
-    // If the child is still running when the parent turn starts, wait_agent blocks
-    // until mailbox delivery. The follow-up request must then contain that delivery.
-    mount_sse_once_match(
-        &server,
-        |req: &wiremock::Request| {
-            body_contains(req, TURN_2_NO_WAIT_PROMPT)
-                && !body_contains(req, "Message Type: FINAL_ANSWER")
-        },
-        sse(vec![
-            ev_response_created("resp-parent-3"),
-            ev_function_call_with_namespace(
-                "wait-agent-call",
-                MULTI_AGENT_V2_NAMESPACE,
-                "wait_agent",
-                "{}",
-            ),
-            ev_completed("resp-parent-3"),
-        ]),
-    )
-    .await;
+    let busy_parent_request = match parent_state {
+        ParentCompletionState::Busy => Some(
+            mount_sse_once_match(
+                &server,
+                |req: &wiremock::Request| {
+                    body_contains(req, TURN_2_NO_WAIT_PROMPT)
+                        && !body_contains(req, "Message Type: FINAL_ANSWER")
+                },
+                sse(vec![
+                    ev_response_created("resp-parent-busy-wait"),
+                    ev_function_call_with_namespace(
+                        "wait-agent-call",
+                        MULTI_AGENT_V2_NAMESPACE,
+                        "wait_agent",
+                        "{}",
+                    ),
+                    ev_completed("resp-parent-busy-wait"),
+                ]),
+            )
+            .await,
+        ),
+        ParentCompletionState::Idle => None,
+    };
     let agent_request = mount_sse_once_match(
         &server,
         |req: &wiremock::Request| {
-            body_contains(req, TURN_2_NO_WAIT_PROMPT)
-                && body_contains(req, "Message Type: FINAL_ANSWER")
-                && body_contains(req, expected_text)
+            body_contains(req, "Message Type: FINAL_ANSWER") && body_contains(req, expected_text)
         },
         sse(vec![
-            ev_response_created("resp-parent-4"),
-            ev_assistant_message("msg-parent-4", "done"),
-            ev_completed("resp-parent-4"),
+            ev_response_created("resp-parent-continuation"),
+            ev_assistant_message("msg-parent-continuation", "continued automatically"),
+            ev_completed("resp-parent-continuation"),
         ]),
     )
     .await;
@@ -1402,12 +1522,43 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
 
     test.submit_turn(TURN_1_PROMPT).await?;
     let _ = wait_for_requests(&child_request).await?;
-    test.submit_turn(TURN_2_NO_WAIT_PROMPT).await?;
-
-    let request = wait_for_requests(&agent_request)
-        .await?
-        .pop()
-        .expect("agent message request");
+    match parent_state {
+        ParentCompletionState::Busy => {
+            test.submit_turn(TURN_2_NO_WAIT_PROMPT).await?;
+            let busy_parent_request = busy_parent_request.as_ref().expect("busy parent request");
+            let _ = wait_for_requests(busy_parent_request).await?;
+        }
+        ParentCompletionState::Idle => {}
+    }
+    let request = match parent_state {
+        ParentCompletionState::Busy => wait_for_matching_request(&agent_request, |request| {
+            request
+                .inputs_of_type("agent_message")
+                .iter()
+                .any(|input| input.to_string().contains(expected_text))
+        })
+        .await?,
+        ParentCompletionState::Idle => {
+            let ((), request) = tokio::join!(
+                wait_for_event_match(test.codex.as_ref(), |event| match event {
+                    EventMsg::TurnComplete(event)
+                        if event.last_agent_message.as_deref()
+                            == Some("continued automatically") =>
+                    {
+                        Some(())
+                    }
+                    _ => None,
+                }),
+                wait_for_matching_request(&agent_request, |request| {
+                    request
+                        .inputs_of_type("agent_message")
+                        .iter()
+                        .any(|input| input.to_string().contains(expected_text))
+                })
+            );
+            request?
+        }
+    };
     assert_eq!(
         strip_metadata_from_json(Value::Array(request.inputs_of_type("agent_message"))),
         Value::Array(vec![json!({
@@ -1420,120 +1571,13 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
             }],
         })])
     );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_agent_v2_completion_callback_starts_one_idle_continuation() -> Result<()> {
-    const REGISTER_CALLBACK_CALL_ID: &str = "register-callback-call";
-
-    let server = start_mock_server().await;
-    let spawn_args = serde_json::to_string(&json!({
-        "message": "opaque-encrypted-message",
-        "task_name": "worker",
-    }))?;
-    mount_sse_once_match(
-        &server,
-        |req: &wiremock::Request| body_contains(req, TURN_1_PROMPT),
-        sse(vec![
-            ev_response_created("resp-parent-1"),
-            ev_function_call_with_namespace(
-                SPAWN_CALL_ID,
-                MULTI_AGENT_V2_NAMESPACE,
-                "spawn_agent",
-                &spawn_args,
-            ),
-            ev_completed("resp-parent-1"),
-        ]),
-    )
-    .await;
-    let child_request = mount_response_once_match(
-        &server,
-        |req: &wiremock::Request| request_has_input_type(req, "agent_message"),
-        sse_response(sse(vec![
-            ev_response_created("resp-child-1"),
-            ev_assistant_message("msg-child-1", "child done"),
-            ev_completed("resp-child-1"),
-        ]))
-        .set_delay(Duration::from_secs(1)),
-    )
-    .await;
-    let callback_args = serde_json::to_string(&json!({"targets": ["worker"]}))?;
-    mount_sse_once_match(
-        &server,
-        |req: &wiremock::Request| {
-            body_contains(req, SPAWN_CALL_ID) && !body_contains(req, REGISTER_CALLBACK_CALL_ID)
-        },
-        sse(vec![
-            ev_response_created("resp-parent-2"),
-            ev_function_call(
-                REGISTER_CALLBACK_CALL_ID,
-                "register_completion_callback",
-                &callback_args,
-            ),
-            ev_completed("resp-parent-2"),
-        ]),
-    )
-    .await;
-    mount_sse_once_match(
-        &server,
-        |req: &wiremock::Request| {
-            body_contains(req, REGISTER_CALLBACK_CALL_ID)
-                && !body_contains(req, "Message Type: FINAL_ANSWER")
-        },
-        sse(vec![
-            ev_response_created("resp-parent-3"),
-            ev_assistant_message("msg-parent-3", "parent idle"),
-            ev_completed("resp-parent-3"),
-        ]),
-    )
-    .await;
-    let auto_follow_up = mount_sse_once_match(
-        &server,
-        |req: &wiremock::Request| {
-            body_contains(req, "Message Type: FINAL_ANSWER") && body_contains(req, "child done")
-        },
-        sse(vec![
-            ev_response_created("resp-parent-4"),
-            ev_assistant_message("msg-parent-4", "continued automatically"),
-            ev_completed("resp-parent-4"),
-        ]),
-    )
-    .await;
-    let test = test_codex()
-        .with_model("koffing")
-        .with_config(|config| {
-            config
-                .features
-                .enable(Feature::Collab)
-                .expect("test config should allow feature update");
-            config
-                .features
-                .enable(Feature::MultiAgentV2)
-                .expect("test config should allow feature update");
-        })
-        .build_with_auto_env(&server)
-        .await?;
-
-    test.submit_turn(TURN_1_PROMPT).await?;
-    let _ = wait_for_requests(&child_request).await?;
-    let request = wait_for_requests(&auto_follow_up)
-        .await?
-        .pop()
-        .expect("automatic callback follow-up request");
-
     assert_eq!(
-        strip_metadata_from_json(Value::Array(request.inputs_of_type("agent_message"))),
-        Value::Array(vec![json!({
-            "type": "agent_message",
-            "author": "/root/worker",
-            "recipient": "/root",
-            "content": [{
-                "type": "input_text",
-                "text": "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\nchild done",
-            }],
-        })])
+        received_request_count(&server, |request| {
+            body_contains(request, "Message Type: FINAL_ANSWER")
+                && body_contains(request, expected_text)
+        })
+        .await,
+        1
     );
 
     Ok(())
