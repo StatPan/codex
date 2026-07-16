@@ -34,6 +34,7 @@ use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_path_uri::PathUri;
 use rand::Rng;
 use rand::rng;
+use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::sandboxing::SandboxPermissions;
@@ -71,6 +72,17 @@ pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_BYTES: usize = 1024 * 1024; // 1 MiB
 pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_TOKENS: usize = UNIFIED_EXEC_OUTPUT_MAX_BYTES / 4;
 pub(crate) const MAX_UNIFIED_EXEC_PROCESSES: usize = 64;
+pub(crate) const COMPLETION_CALLBACK_PENDING: u8 = 0;
+pub(crate) const COMPLETION_CALLBACK_ARMED: u8 = 1;
+pub(crate) const COMPLETION_CALLBACK_SUPPRESSED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecCommandOnExit {
+    #[default]
+    Ignore,
+    Wake,
+}
 
 pub(crate) struct UnifiedExecContext {
     pub session: Arc<Session>,
@@ -96,6 +108,7 @@ pub(crate) struct ExecCommandRequest {
     pub process_id: i32,
     pub yield_time_ms: u64,
     pub max_output_tokens: Option<usize>,
+    pub on_exit: ExecCommandOnExit,
     pub cwd: PathUri,
     pub sandbox_cwd: PathUri,
     pub turn_environment: TurnEnvironment,

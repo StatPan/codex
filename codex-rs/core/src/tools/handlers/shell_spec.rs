@@ -57,6 +57,17 @@ pub(crate) fn create_exec_command_tool_with_environment_id(
                 "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.".to_string(),
             )),
         ),
+        (
+            "on_exit".to_string(),
+            {
+                let mut schema = JsonSchema::string(Some(
+                    "For a command that yields a session ID, `wake` queues one bounded completion receipt and resumes the owning thread when the process exits. Defaults to `ignore`."
+                        .to_string(),
+                ));
+                schema.enum_values = Some(vec![json!("ignore"), json!("wake")]);
+                schema
+            },
+        ),
     ]);
     if include_shell_parameter {
         properties.insert(
