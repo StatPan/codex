@@ -502,17 +502,16 @@ impl AgentControl {
                 .await?;
             }
         }
-        if multi_agent_version != MultiAgentVersion::V2 {
+        if multi_agent_version == MultiAgentVersion::V1 {
             let child_reference = agent_metadata
                 .agent_path
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| new_thread.thread_id.to_string());
-            self.maybe_start_completion_watcher(
+            self.maybe_start_legacy_completion_watcher(
                 new_thread.thread_id,
                 notification_source,
                 child_reference,
-                agent_metadata.agent_path.clone(),
             );
         }
 
@@ -857,17 +856,16 @@ impl AgentControl {
         // Resumed threads are re-registered in-memory and need the same listener
         // attachment path as freshly spawned threads.
         state.notify_thread_created(resumed_thread.thread_id);
-        if multi_agent_version != MultiAgentVersion::V2 {
+        if multi_agent_version == MultiAgentVersion::V1 {
             let child_reference = agent_metadata
                 .agent_path
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| resumed_thread.thread_id.to_string());
-            self.maybe_start_completion_watcher(
+            self.maybe_start_legacy_completion_watcher(
                 resumed_thread.thread_id,
                 Some(notification_source.clone()),
                 child_reference,
-                agent_metadata.agent_path.clone(),
             );
         }
         self.persist_thread_spawn_edge_for_source(
