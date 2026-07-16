@@ -58,7 +58,3 @@ impl ContextualUserFragment for BackgroundExecCompletion {
         )
     }
 }
-
-#[cfg(test)]
-#[path = "background_exec_completion_tests.rs"]
-mod tests;

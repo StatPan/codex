@@ -111,7 +111,7 @@ pub(crate) fn start_streaming_output(
 /// Spawn a background watcher that waits for the PTY to exit and then emits a
 /// single ExecCommandEnd event with the aggregated transcript.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn spawn_exit_watcher(
+pub(crate) fn spawn_exit_watcher(
     process: Arc<UnifiedExecProcess>,
     session_ref: Arc<Session>,
     turn_ref: Arc<TurnContext>,
@@ -127,16 +127,6 @@ pub(crate) async fn spawn_exit_watcher(
 ) {
     let exit_token = process.cancellation_token();
     let output_drained = process.output_drained_notify();
-    let turn_done = {
-        let active_turn = session_ref.active_turn.lock().await;
-        active_turn.as_ref().and_then(|active_turn| {
-            active_turn.task.as_ref().and_then(|task| {
-                (task.turn_context.sub_id == turn_ref.sub_id)
-                    .then(|| Arc::clone(&task.done).notified_owned())
-            })
-        })
-    };
-
     tokio::spawn(async move {
         exit_token.cancelled().await;
         output_drained.notified().await;
@@ -190,7 +180,20 @@ pub(crate) async fn spawn_exit_watcher(
             {
                 tokio::task::yield_now().await;
             }
-            if let Some(turn_done) = turn_done {
+            loop {
+                let active_turn = session_ref.active_turn.lock().await;
+                let turn_done = active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.task.as_ref())
+                    .map(|task| {
+                        let mut turn_done = Box::pin(Arc::clone(&task.done).notified_owned());
+                        turn_done.as_mut().enable();
+                        turn_done
+                    });
+                drop(active_turn);
+                let Some(turn_done) = turn_done else {
+                    break;
+                };
                 turn_done.await;
             }
             if completion_delivery_state

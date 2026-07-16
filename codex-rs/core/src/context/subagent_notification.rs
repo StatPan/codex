@@ -60,7 +60,3 @@ impl ContextualUserFragment for SubagentNotification {
         )
     }
 }
-
-#[cfg(test)]
-#[path = "subagent_notification_tests.rs"]
-mod tests;

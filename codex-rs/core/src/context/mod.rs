@@ -7,6 +7,9 @@ mod available_skills_instructions;
 mod background_exec_completion;
 mod bounded_text;
 mod collaboration_mode_instructions;
+#[cfg(test)]
+#[path = "completion_fragment_tests.rs"]
+mod completion_fragment_tests;
 mod contextual_user_message;
 mod current_time_reminder;
 mod environment_context;

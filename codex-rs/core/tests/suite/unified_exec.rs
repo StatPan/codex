@@ -91,6 +91,24 @@ fn completion_command_args(marker: &str, delay_ms: u64, yield_time_ms: u64) -> V
     })
 }
 
+fn tool_call_sse(call_id: &str, tool: &str, args: &Value) -> String {
+    let response_id = format!("resp-{call_id}");
+    sse(vec![
+        ev_response_created(&response_id),
+        ev_function_call(call_id, tool, &args.to_string()),
+        ev_completed(&response_id),
+    ])
+}
+
+fn assistant_sse(message: &str) -> String {
+    let response_id = format!("resp-{message}");
+    sse(vec![
+        ev_response_created(&response_id),
+        ev_assistant_message(&format!("msg-{message}"), message),
+        ev_completed(&response_id),
+    ])
+}
+
 fn extract_output_text(item: &Value) -> Option<&str> {
     item.get("output").and_then(|value| match value {
         Value::String(text) => Some(text.as_str()),
@@ -867,21 +885,9 @@ async fn unified_exec_on_exit_wake_starts_idle_continuation() -> Result<()> {
     let response_mock = mount_sse_sequence(
         &server,
         vec![
-            sse(vec![
-                ev_response_created("resp-1"),
-                ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
-                ev_completed("resp-1"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-2"),
-                ev_assistant_message("msg-1", "parent idle"),
-                ev_completed("resp-2"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-3"),
-                ev_assistant_message("msg-2", "continued automatically"),
-                ev_completed("resp-3"),
-            ]),
+            tool_call_sse(call_id, "exec_command", &args),
+            assistant_sse("parent idle"),
+            assistant_sse("continued automatically"),
         ],
     )
     .await;
@@ -905,19 +911,16 @@ async fn unified_exec_on_exit_wake_starts_idle_continuation() -> Result<()> {
     assert_eq!(callback_requests.len(), 1);
     let callback_request = callback_requests[0];
     let user_messages = callback_request.message_input_texts("user");
-    assert_eq!(
-        user_messages.iter().any(|message| {
+    assert!(user_messages.iter().any(|message| {
             message.contains("<background_exec_completion>")
                 && message.contains("BACKGROUND-CALLBACK-DONE")
-        }),
-        true
-    );
-    assert_eq!(
+        }));
+    assert!(
+        !
         callback_request
             .message_input_texts("assistant")
             .iter()
-            .any(|message| message.contains("<background_exec_completion>")),
-        false
+            .any(|message| message.contains("<background_exec_completion>"))
     );
     Ok(())
 }
@@ -940,29 +943,9 @@ async fn write_stdin_claims_on_exit_wake_completion_in_current_turn() -> Result<
     let response_mock = mount_sse_sequence(
         &server,
         vec![
-            sse(vec![
-                ev_response_created("resp-1"),
-                ev_function_call(
-                    open_call_id,
-                    "exec_command",
-                    &serde_json::to_string(&open_args)?,
-                ),
-                ev_completed("resp-1"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-2"),
-                ev_function_call(
-                    poll_call_id,
-                    "write_stdin",
-                    &serde_json::to_string(&poll_args)?,
-                ),
-                ev_completed("resp-2"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-3"),
-                ev_assistant_message("msg-1", "completion claimed in current turn"),
-                ev_completed("resp-3"),
-            ]),
+            tool_call_sse(open_call_id, "exec_command", &open_args),
+            tool_call_sse(poll_call_id, "write_stdin", &poll_args),
+            assistant_sse("completion claimed in current turn"),
         ],
     )
     .await;
@@ -1016,16 +999,8 @@ async fn on_exit_wake_does_not_wake_for_foreground_completion() -> Result<()> {
     let response_mock = mount_sse_sequence(
         &server,
         vec![
-            sse(vec![
-                ev_response_created("resp-foreground-1"),
-                ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
-                ev_completed("resp-foreground-1"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-foreground-2"),
-                ev_assistant_message("msg-foreground-1", "foreground complete"),
-                ev_completed("resp-foreground-2"),
-            ]),
+            tool_call_sse(call_id, "exec_command", &args),
+            assistant_sse("foreground complete"),
         ],
     )
     .await;

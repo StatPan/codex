@@ -970,8 +970,7 @@ impl UnifiedExecProcessManager {
             on_exit,
             callback_command,
             completion_delivery_state,
-        )
-        .await;
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

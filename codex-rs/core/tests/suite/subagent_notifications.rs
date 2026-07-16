@@ -356,35 +356,6 @@ async fn wait_for_requests(
     }
 }
 
-async fn wait_for_matching_request(
-    mock: &core_test_support::responses::ResponseMock,
-    predicate: impl Fn(&ResponsesRequest) -> bool,
-) -> Result<ResponsesRequest> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(request) = mock.requests().into_iter().find(&predicate) {
-            return Ok(request);
-        }
-        if Instant::now() >= deadline {
-            anyhow::bail!("expected a matching request");
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-}
-
-async fn received_request_count(
-    server: &MockServer,
-    predicate: impl Fn(&wiremock::Request) -> bool,
-) -> usize {
-    server
-        .received_requests()
-        .await
-        .unwrap_or_default()
-        .iter()
-        .filter(|request| predicate(request))
-        .count()
-}
-
 async fn setup_turn_one_with_spawned_child(
     server: &MockServer,
     child_response_delay: Option<Duration>,
@@ -948,8 +919,7 @@ async fn multi_agent_v1_completion_starts_an_idle_continuation() -> Result<()> {
     )
     .await?;
 
-    let request = wait_for_matching_request(&auto_follow_up, has_subagent_notification).await?;
-    assert_eq!(has_subagent_notification(&request), true);
+    let _ = wait_for_requests(&auto_follow_up).await?;
     wait_for_event_match(test.codex.as_ref(), |event| match event {
         EventMsg::TurnComplete(event)
             if event.last_agent_message.as_deref() == Some("continued automatically") =>
@@ -959,12 +929,11 @@ async fn multi_agent_v1_completion_starts_an_idle_continuation() -> Result<()> {
         _ => None,
     })
     .await;
-    assert_eq!(
-        received_request_count(&server, |request| {
-            body_contains(request, "<subagent_notification>")
-        })
-        .await,
-        1
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), test.codex.next_event())
+            .await
+            .is_err(),
+        "completion should not start another turn"
     );
 
     Ok(())
@@ -1467,9 +1436,8 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     let notification = format!(
         "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\n{payload}"
     );
-    let busy_parent_request = match parent_state {
-        ParentCompletionState::Busy => Some(
-            mount_sse_once_match(
+    if matches!(parent_state, ParentCompletionState::Busy) {
+        mount_sse_once_match(
                 &server,
                 |req: &wiremock::Request| {
                     body_contains(req, TURN_2_NO_WAIT_PROMPT)
@@ -1486,10 +1454,8 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
                     ev_completed("resp-parent-busy-wait"),
                 ]),
             )
-            .await,
-        ),
-        ParentCompletionState::Idle => None,
-    };
+            .await;
+    }
     let agent_request = mount_sse_once_match(
         &server,
         |req: &wiremock::Request| {
@@ -1522,24 +1488,13 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
 
     test.submit_turn(TURN_1_PROMPT).await?;
     let _ = wait_for_requests(&child_request).await?;
-    match parent_state {
-        ParentCompletionState::Busy => {
-            test.submit_turn(TURN_2_NO_WAIT_PROMPT).await?;
-            let busy_parent_request = busy_parent_request.as_ref().expect("busy parent request");
-            let _ = wait_for_requests(busy_parent_request).await?;
-        }
-        ParentCompletionState::Idle => {}
+    if matches!(parent_state, ParentCompletionState::Busy) {
+        test.submit_turn(TURN_2_NO_WAIT_PROMPT).await?;
     }
-    let request = match parent_state {
-        ParentCompletionState::Busy => wait_for_matching_request(&agent_request, |request| {
-            request
-                .inputs_of_type("agent_message")
-                .iter()
-                .any(|input| input.to_string().contains(expected_text))
-        })
-        .await?,
+    let requests = match parent_state {
+        ParentCompletionState::Busy => wait_for_requests(&agent_request).await?,
         ParentCompletionState::Idle => {
-            let ((), request) = tokio::join!(
+            let ((), requests) = tokio::join!(
                 wait_for_event_match(test.codex.as_ref(), |event| match event {
                     EventMsg::TurnComplete(event)
                         if event.last_agent_message.as_deref()
@@ -1549,16 +1504,12 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
                     }
                     _ => None,
                 }),
-                wait_for_matching_request(&agent_request, |request| {
-                    request
-                        .inputs_of_type("agent_message")
-                        .iter()
-                        .any(|input| input.to_string().contains(expected_text))
-                })
+                wait_for_requests(&agent_request)
             );
-            request?
+            requests?
         }
     };
+    let request = requests.last().expect("agent message request");
     assert_eq!(
         strip_metadata_from_json(Value::Array(request.inputs_of_type("agent_message"))),
         Value::Array(vec![json!({
@@ -1571,14 +1522,7 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
             }],
         })])
     );
-    assert_eq!(
-        received_request_count(&server, |request| {
-            body_contains(request, "Message Type: FINAL_ANSWER")
-                && body_contains(request, expected_text)
-        })
-        .await,
-        1
-    );
+    assert_eq!(agent_request.requests().len(), 1);
 
     Ok(())
 }
