@@ -1,13 +1,19 @@
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tokio::sync::Mutex;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio::time::Sleep;
 
+use super::COMPLETION_CALLBACK_ARMED;
+use super::COMPLETION_CALLBACK_PENDING;
+use super::ExecCommandOnExit;
 use super::UnifiedExecContext;
 use super::process::UnifiedExecProcess;
+use crate::context::BackgroundExecCompletion;
+use crate::context::ContextualUserFragment;
 use crate::exec::MAX_EXEC_OUTPUT_DELTAS_PER_CALL;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -22,6 +28,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::ExecOutputStream;
+use codex_protocol::protocol::InterAgentCommunication;
 use codex_utils_path_uri::PathUri;
 
 pub(crate) const TRAILING_OUTPUT_GRACE: Duration = Duration::from_millis(100);
@@ -114,6 +121,9 @@ pub(crate) fn spawn_exit_watcher(
     process_id: i32,
     transcript: Arc<Mutex<HeadTailBuffer>>,
     started_at: Instant,
+    on_exit: ExecCommandOnExit,
+    callback_command: String,
+    completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
 ) {
     let exit_token = process.cancellation_token();
     let output_drained = process.output_drained_notify();
@@ -123,10 +133,22 @@ pub(crate) fn spawn_exit_watcher(
         output_drained.notified().await;
 
         let duration = Instant::now().saturating_duration_since(started_at);
-        if let Some(message) = process.failure_message() {
+        let failure_message = process.failure_message();
+        let exit_code = if failure_message.is_some() {
+            -1
+        } else {
+            process.exit_code().unwrap_or(-1)
+        };
+        let aggregated_output = resolve_aggregated_output(&transcript, String::new()).await;
+        let callback_output = match failure_message.as_ref() {
+            Some(message) if aggregated_output.is_empty() => message.clone(),
+            Some(message) => format!("{aggregated_output}\n{message}"),
+            None => aggregated_output,
+        };
+        if let Some(message) = failure_message {
             emit_failed_exec_end_for_unified_exec(
-                session_ref,
-                turn_ref,
+                Arc::clone(&session_ref),
+                Arc::clone(&turn_ref),
                 call_id,
                 command,
                 cwd,
@@ -138,10 +160,9 @@ pub(crate) fn spawn_exit_watcher(
             )
             .await;
         } else {
-            let exit_code = process.exit_code().unwrap_or(-1);
             emit_exec_end_for_unified_exec(
-                session_ref,
-                turn_ref,
+                Arc::clone(&session_ref),
+                Arc::clone(&turn_ref),
                 call_id,
                 command,
                 cwd,
@@ -152,6 +173,36 @@ pub(crate) fn spawn_exit_watcher(
                 duration,
             )
             .await;
+        }
+
+        if on_exit == ExecCommandOnExit::Wake {
+            while completion_callback_state.load(Ordering::Acquire) == COMPLETION_CALLBACK_PENDING {
+                tokio::task::yield_now().await;
+            }
+            if completion_callback_state.load(Ordering::Acquire) == COMPLETION_CALLBACK_ARMED {
+                let agent_path = turn_ref
+                    .session_source
+                    .get_agent_path()
+                    .unwrap_or_else(codex_protocol::AgentPath::root);
+                let message = BackgroundExecCompletion::new(
+                    process_id,
+                    callback_command,
+                    exit_code,
+                    callback_output,
+                )
+                .render();
+                session_ref
+                    .input_queue
+                    .enqueue_mailbox_communication(InterAgentCommunication::new(
+                        agent_path.clone(),
+                        agent_path,
+                        Vec::new(),
+                        message,
+                        /*trigger_turn*/ true,
+                    ))
+                    .await;
+                session_ref.maybe_start_turn_for_pending_work().await;
+            }
         }
     });
 }

@@ -35,6 +35,10 @@ use crate::tools::runtimes::unified_exec::UnifiedExecRuntime;
 use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
+use crate::unified_exec::COMPLETION_CALLBACK_ARMED;
+use crate::unified_exec::COMPLETION_CALLBACK_PENDING;
+use crate::unified_exec::COMPLETION_CALLBACK_SUPPRESSED;
+use crate::unified_exec::ExecCommandOnExit;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::MAX_YIELD_TIME_MS;
@@ -215,11 +219,18 @@ struct PreparedProcessHandles {
 
 struct InitialExecCommandGuard {
     active: Arc<AtomicBool>,
+    completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Drop for InitialExecCommandGuard {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
+        let _ = self.completion_callback_state.compare_exchange(
+            COMPLETION_CALLBACK_PENDING,
+            COMPLETION_CALLBACK_SUPPRESSED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -450,6 +461,9 @@ impl UnifiedExecProcessManager {
 
         start_streaming_output(&process, context, Arc::clone(&transcript));
         let start = Instant::now();
+        let completion_callback_state = Arc::new(std::sync::atomic::AtomicU8::new(
+            COMPLETION_CALLBACK_PENDING,
+        ));
         // Persist live sessions before the initial yield wait so interrupting the
         // turn cannot drop the last Arc and terminate the background process.
         let process_started_alive = !process.has_exited() && process.exit_code().is_none();
@@ -460,6 +474,7 @@ impl UnifiedExecProcessManager {
                 context,
                 &request.command,
                 request.hook_command.clone(),
+                request.on_exit,
                 cwd.clone(),
                 start,
                 request.process_id,
@@ -467,10 +482,12 @@ impl UnifiedExecProcessManager {
                 deferred_network_approval.clone(),
                 Arc::clone(&transcript),
                 Arc::clone(&initial_exec_command_active),
+                Arc::clone(&completion_callback_state),
             )
             .await;
             Some(InitialExecCommandGuard {
                 active: initial_exec_command_active,
+                completion_callback_state: Arc::clone(&completion_callback_state),
             })
         } else {
             None
@@ -561,7 +578,13 @@ impl UnifiedExecProcessManager {
                     exit_code,
                     process_id,
                     ..
-                } => (Some(process_id), exit_code),
+                } => {
+                    if request.on_exit == ExecCommandOnExit::Wake {
+                        completion_callback_state
+                            .store(COMPLETION_CALLBACK_ARMED, Ordering::Release);
+                    }
+                    (Some(process_id), exit_code)
+                }
                 ProcessStatus::Exited { exit_code, entry } => {
                     if let Err(message) =
                         finish_deferred_network_approval_after_process_exit_for_session(
@@ -886,6 +909,7 @@ impl UnifiedExecProcessManager {
         context: &UnifiedExecContext,
         command: &[String],
         hook_command: String,
+        on_exit: ExecCommandOnExit,
         cwd: PathUri,
         started_at: Instant,
         process_id: i32,
@@ -893,7 +917,9 @@ impl UnifiedExecProcessManager {
         network_approval: Option<DeferredNetworkApproval>,
         transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
         initial_exec_command_active: Arc<AtomicBool>,
+        completion_callback_state: Arc<std::sync::atomic::AtomicU8>,
     ) {
+        let callback_command = hook_command.clone();
         let entry = ProcessEntry {
             process: Arc::clone(&process),
             call_id: context.call_id.clone(),
@@ -929,6 +955,9 @@ impl UnifiedExecProcessManager {
             process_id,
             transcript,
             started_at,
+            on_exit,
+            callback_command,
+            completion_callback_state,
         );
     }
 

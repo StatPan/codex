@@ -71,6 +71,17 @@ fn exec_command_tool_matches_expected_spec() {
                 )),
         ),
         (
+            "on_exit".to_string(),
+            {
+                let mut schema = JsonSchema::string(Some(
+                    "For a command that yields a session ID, `wake` queues one bounded completion receipt and resumes the owning thread when the process exits. Defaults to `ignore`."
+                        .to_string(),
+                ));
+                schema.enum_values = Some(vec![json!("ignore"), json!("wake")]);
+                schema
+            },
+        ),
+        (
             "login".to_string(),
             JsonSchema::boolean(Some(
                     "True runs the shell with -l/-i semantics; false disables them. Defaults to true.".to_string(),
