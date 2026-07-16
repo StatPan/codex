@@ -10,6 +10,7 @@ use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::to_response;
 use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadDeleteParams;
 use codex_app_server_protocol::ThreadDeleteResponse;
 use codex_app_server_protocol::ThreadForkParams;
@@ -50,7 +51,15 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
 
     let mut thread_ids_to_delete = Vec::new();
     let test_result = async {
-        let thread_id = {
+        let (
+            thread_id,
+            first_turns,
+            turns_cursor,
+            expected_turns,
+            first_items,
+            items_cursor,
+            expected_items,
+        ) = {
             let mut first = TestAppServer::builder()
                 .with_codex_home(codex_home.path())
                 .without_auto_env()
@@ -75,7 +84,36 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
 
             complete_turn(&mut first, &thread_id, "first persisted turn").await?;
             complete_turn(&mut first, &thread_id, "second persisted turn").await?;
-            thread_id
+
+            let first_turn_page = list_turn_page(&mut first, &thread_id, None).await?;
+            let turns_cursor = first_turn_page
+                .next_cursor
+                .clone()
+                .expect("two turns must produce a continuation cursor");
+            let mut expected_turns = first_turn_page.data.clone();
+            expected_turns.extend(
+                collect_turn_pages(&mut first, &thread_id, Some(turns_cursor.clone())).await?,
+            );
+
+            let first_item_page = list_item_page(&mut first, &thread_id, None).await?;
+            let items_cursor = first_item_page
+                .next_cursor
+                .clone()
+                .expect("two turns must produce an item continuation cursor");
+            let mut expected_items = first_item_page.data.clone();
+            expected_items.extend(
+                collect_item_pages(&mut first, &thread_id, Some(items_cursor.clone())).await?,
+            );
+
+            (
+                thread_id,
+                first_turn_page.data,
+                turns_cursor,
+                expected_turns,
+                first_item_page.data,
+                items_cursor,
+                expected_items,
+            )
         };
 
         let mut second = TestAppServer::builder()
@@ -158,6 +196,39 @@ async fn postgres_thread_store_survives_process_restart_and_supports_fork_and_ro
 
         complete_turn(&mut second, &thread_id, "turn after process restart").await?;
 
+        let mut restarted_turns = first_turns;
+        restarted_turns
+            .extend(collect_turn_pages(&mut second, &thread_id, Some(turns_cursor)).await?);
+        assert_eq!(
+            restarted_turns, expected_turns,
+            "thread/turns/list must preserve its snapshot across process restart"
+        );
+
+        let mut restarted_items = first_items;
+        restarted_items
+            .extend(collect_item_pages(&mut second, &thread_id, Some(items_cursor)).await?);
+        assert_eq!(
+            restarted_items, expected_items,
+            "thread/items/list must preserve its snapshot across process restart"
+        );
+
+        let current_turns = collect_turn_pages(&mut second, &thread_id, None).await?;
+        assert_eq!(
+            current_turns.len(),
+            expected_turns.len() + 1,
+            "a fresh turn read must include the post-snapshot append"
+        );
+        let current_items = collect_item_pages(&mut second, &thread_id, None).await?;
+        assert_eq!(
+            materialized_user_texts(current_items.as_slice()),
+            vec![
+                "first persisted turn",
+                "second persisted turn",
+                "turn after process restart",
+            ],
+            "a fresh item read must include the post-snapshot append"
+        );
+
         let fork_id = second
             .send_thread_fork_request(ThreadForkParams {
                 thread_id: thread_id.clone(),
@@ -234,6 +305,84 @@ fn materialized_user_texts(items: &[ThreadItem]) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+async fn list_turn_page(
+    mcp: &mut TestAppServer,
+    thread_id: &str,
+    cursor: Option<String>,
+) -> Result<ThreadTurnsListResponse> {
+    let request_id = mcp
+        .send_thread_turns_list_request(ThreadTurnsListParams {
+            thread_id: thread_id.to_string(),
+            cursor,
+            limit: Some(1),
+            sort_direction: Some(SortDirection::Asc),
+            items_view: None,
+        })
+        .await?;
+    let response: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_response_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    to_response(response)
+}
+
+async fn collect_turn_pages(
+    mcp: &mut TestAppServer,
+    thread_id: &str,
+    mut cursor: Option<String>,
+) -> Result<Vec<codex_app_server_protocol::Turn>> {
+    let mut turns = Vec::new();
+    for _ in 0..16 {
+        let page = list_turn_page(mcp, thread_id, cursor).await?;
+        turns.extend(page.data);
+        let Some(next_cursor) = page.next_cursor else {
+            return Ok(turns);
+        };
+        cursor = Some(next_cursor);
+    }
+    anyhow::bail!("thread/turns/list did not terminate within 16 bounded pages")
+}
+
+async fn list_item_page(
+    mcp: &mut TestAppServer,
+    thread_id: &str,
+    cursor: Option<String>,
+) -> Result<ThreadItemsListResponse> {
+    let request_id = mcp
+        .send_thread_items_list_request(ThreadItemsListParams {
+            thread_id: thread_id.to_string(),
+            turn_id: None,
+            cursor,
+            limit: Some(1),
+            sort_direction: Some(SortDirection::Asc),
+        })
+        .await?;
+    let response: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_response_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    to_response(response)
+}
+
+async fn collect_item_pages(
+    mcp: &mut TestAppServer,
+    thread_id: &str,
+    mut cursor: Option<String>,
+) -> Result<Vec<ThreadItem>> {
+    let mut items = Vec::new();
+    for _ in 0..32 {
+        let page = list_item_page(mcp, thread_id, cursor).await?;
+        items.extend(page.data);
+        let Some(next_cursor) = page.next_cursor else {
+            return Ok(items);
+        };
+        cursor = Some(next_cursor);
+    }
+    anyhow::bail!("thread/items/list did not terminate within 32 bounded pages")
 }
 
 async fn complete_turn(mcp: &mut TestAppServer, thread_id: &str, text: &str) -> Result<()> {
