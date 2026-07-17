@@ -100,6 +100,39 @@ pub fn parse_shell_script_into_commands(script: &str) -> Option<Vec<Vec<String>>
     try_parse_word_only_commands_sequence(&tree, script)
 }
 
+/// Returns whether a valid shell script contains a command terminated with
+/// the POSIX background operator `&`.
+///
+/// Ampersands used by other syntax, including `&&`, redirections, quoted
+/// strings, and arithmetic expressions, are not treated as background jobs.
+pub fn shell_script_has_background_job(script: &str) -> bool {
+    let Some(tree) = try_parse_shell(script) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "&"
+            && node
+                .parent()
+                .is_none_or(|parent| parent.kind() != "binary_expression")
+        {
+            return true;
+        }
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+
+    false
+}
+
 pub fn extract_bash_command(command: &[String]) -> Option<(&str, &str)> {
     let [shell, flag, script] = command else {
         return None;
@@ -491,6 +524,33 @@ mod tests {
     fn rejects_redirections_and_unsupported_operators() {
         assert!(parse_seq("ls > out.txt").is_none());
         assert!(parse_seq("echo hi & echo bye").is_none());
+    }
+
+    #[test]
+    fn detects_background_job_operator() {
+        assert!(shell_script_has_background_job("sleep 1 & echo pid=$!"));
+        assert!(shell_script_has_background_job("sleep 1 &"));
+    }
+
+    #[test]
+    fn ignores_non_background_ampersands() {
+        for script in [
+            "true && echo done",
+            "echo '&'",
+            "echo redirected 2>&1",
+            "echo redirected &>/tmp/output",
+            "echo $((1 & 2))",
+        ] {
+            assert!(
+                !shell_script_has_background_job(script),
+                "unexpected background job in {script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_script_when_detecting_background_jobs() {
+        assert!(!shell_script_has_background_job("echo &&"));
     }
 
     #[test]

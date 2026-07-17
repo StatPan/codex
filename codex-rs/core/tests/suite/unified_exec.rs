@@ -926,6 +926,88 @@ async fn unified_exec_on_exit_wake_starts_idle_continuation() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_exec_on_exit_wake_tracks_posix_shell_background_job() -> Result<()> {
+    skip_if_target_windows!(Ok(()), "uses POSIX shell background-job syntax");
+    skip_if_no_network!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let server = start_mock_server().await;
+    let test = build_completion_wake_test(&server).await?;
+    let call_id = "uexec-on-exit-wake-shell-background";
+    let marker = "SHELL-BACKGROUND-CALLBACK-DONE";
+    let args = json!({
+        "cmd": format!(
+            "(sleep 0.75; printf %s '{marker}') & printf 'BACKGROUND_PID=%s\\n' \"$!\""
+        ),
+        "shell": "bash",
+        "login": false,
+        "on_exit": "wake",
+    });
+    let response_mock = mount_sse_sequence(
+        &server,
+        vec![
+            tool_call_sse(call_id, "exec_command", &args),
+            assistant_sse("parent released before shell background completion"),
+            assistant_sse("shell background continued automatically"),
+        ],
+    )
+    .await;
+
+    submit_unified_exec_turn(
+        &test,
+        "start a shell background command with completion callback",
+        PermissionProfile::Disabled,
+    )
+    .await?;
+
+    let mut parent_released = false;
+    let mut background_finished = false;
+    let mut continuation_finished = false;
+    while !background_finished || !continuation_finished {
+        match test.codex.next_event().await?.msg {
+            EventMsg::ExecCommandEnd(event) if event.call_id == call_id => {
+                assert!(
+                    parent_released,
+                    "parent turn should finish before the shell background job"
+                );
+                background_finished = true;
+            }
+            EventMsg::TurnComplete(event)
+                if event.last_agent_message.as_deref()
+                    == Some("parent released before shell background completion") =>
+            {
+                parent_released = true;
+            }
+            EventMsg::TurnComplete(event)
+                if event.last_agent_message.as_deref()
+                    == Some("shell background continued automatically") =>
+            {
+                continuation_finished = true;
+            }
+            _ => {}
+        }
+    }
+
+    let initial_output = response_mock
+        .function_call_output_text(call_id)
+        .expect("exec command output");
+    let initial_output = parse_unified_exec_output(&initial_output)?;
+    assert!(initial_output.process_id.is_some());
+    let callback_request = response_mock
+        .requests()
+        .into_iter()
+        .find(|request| request.body_contains_text("<background_exec_completion>"))
+        .expect("completion request");
+    assert!(callback_request.body_contains_text(marker));
+    assert_eq!(
+        received_request_count(&server, "<background_exec_completion>").await,
+        1
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_stdin_claims_on_exit_wake_completion_in_current_turn() -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));

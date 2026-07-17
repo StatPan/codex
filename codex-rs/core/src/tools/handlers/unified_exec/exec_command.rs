@@ -21,7 +21,9 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
+use crate::unified_exec::ExecCommandOnExit;
 use crate::unified_exec::ExecCommandRequest;
+use crate::unified_exec::MIN_YIELD_TIME_MS;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
@@ -251,6 +253,10 @@ impl ExecCommandHandler {
             prefix_rule,
             ..
         } = args;
+        let yield_time_ms = yield_time_ms.unwrap_or(match on_exit {
+            ExecCommandOnExit::Ignore => 10_000,
+            ExecCommandOnExit::Wake => MIN_YIELD_TIME_MS,
+        });
 
         let exec_permission_approvals_enabled =
             session.features().enabled(Feature::ExecPermissionApprovals);

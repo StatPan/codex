@@ -36,6 +36,7 @@ use crate::tools::sandboxing::ToolRuntime;
 use crate::tools::sandboxing::managed_network_for_sandbox_permissions;
 use crate::tools::sandboxing::sandbox_permissions_preserving_denied_reads;
 use crate::tools::sandboxing::with_cached_approval;
+use crate::unified_exec::ExecCommandOnExit;
 use crate::unified_exec::NoopSpawnLifecycle;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcess;
@@ -48,6 +49,7 @@ use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::ReviewDecision;
 use codex_sandboxing::SandboxCommand;
 use codex_sandboxing::SandboxablePreference;
+use codex_shell_command::bash::shell_script_has_background_job;
 use codex_shell_command::powershell::prefix_powershell_script_with_utf8;
 use codex_tools::UnifiedExecShellMode;
 use codex_utils_path_uri::PathUri;
@@ -63,6 +65,7 @@ use tracing::error;
 pub struct UnifiedExecRequest {
     pub command: Vec<String>,
     pub shell_type: ShellType,
+    pub on_exit: ExecCommandOnExit,
     pub hook_command: String,
     pub process_id: i32,
     pub cwd: PathUri,
@@ -300,7 +303,20 @@ impl<'a> ToolRuntime<UnifiedExecRequest, UnifiedExecProcess> for UnifiedExecRunt
         attempt: &SandboxAttempt<'_>,
         ctx: &ToolCtx,
     ) -> Result<UnifiedExecProcess, ToolError> {
-        let base_command = &req.command;
+        let mut base_command = req.command.clone();
+        if req.on_exit == ExecCommandOnExit::Wake
+            && matches!(
+                req.shell_type,
+                ShellType::Zsh | ShellType::Bash | ShellType::Sh
+            )
+            && let Some(script) = base_command.get_mut(2)
+            && shell_script_has_background_job(script)
+        {
+            *script = format!(
+                "trap '__codex_completion_exit_status=$?; trap - 0; wait; exit \"$__codex_completion_exit_status\"' 0\n{script}"
+            );
+        }
+        let base_command = &base_command;
         let session_shell = ctx.session.user_shell();
         let shell = req
             .turn_environment
@@ -568,6 +584,7 @@ mod tests {
         let request = UnifiedExecRequest {
             command: vec!["pwd".to_string()],
             shell_type: ShellType::Sh,
+            on_exit: ExecCommandOnExit::Ignore,
             hook_command: "pwd".to_string(),
             process_id: 1000,
             cwd: cwd.into(),
@@ -670,6 +687,7 @@ mod tests {
         UnifiedExecRequest {
             command: vec!["zsh".to_string(), "-c".to_string(), "echo hi".to_string()],
             shell_type: ShellType::Zsh,
+            on_exit: ExecCommandOnExit::Ignore,
             hook_command: "echo hi".to_string(),
             process_id: 1000,
             cwd: cwd.clone().into(),

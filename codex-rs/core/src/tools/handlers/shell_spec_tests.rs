@@ -30,9 +30,9 @@ fn exec_command_tool_matches_expected_spec() {
             .to_string()
     };
     let yield_time_ms_description = if cfg!(windows) {
-        "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 2000-30000 ms. Set a shorter value only when intentionally starting a long-lived or interactive process and you want a session ID promptly."
+        "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. Defaults to 10000 ms, or 2000 ms when `on_exit` is `wake`. Effective range on Windows is 2000-30000 ms."
     } else {
-        "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."
+        "Wait before yielding output. Defaults to 10000 ms, or 250 ms when `on_exit` is `wake`; effective range is 250-30000 ms."
     };
 
     let mut properties = BTreeMap::from([
@@ -74,7 +74,7 @@ fn exec_command_tool_matches_expected_spec() {
             "on_exit".to_string(),
             {
                 let mut schema = JsonSchema::string(Some(
-                    "For a command that yields a session ID, `wake` queues one bounded completion receipt and resumes the owning thread when the process exits. Defaults to `ignore`."
+                    "Use `wake` when the user asks to be notified after a command completes. It returns a live session promptly, keeps POSIX shell jobs started with `&` attached until they finish, queues one bounded completion receipt, and resumes the owning thread without polling. Defaults to `ignore`."
                         .to_string(),
                 ));
                 schema.enum_values = Some(vec![json!("ignore"), json!("wake")]);
