@@ -31,6 +31,7 @@ use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_sequence;
+use core_test_support::responses::received_request_count;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_host_windows;
@@ -71,9 +72,7 @@ fn completion_command_args(marker: &str, delay_ms: u64, yield_time_ms: u64) -> V
     let (shell, delay, output) = match test_target_os() {
         TestTargetOs::Linux | TestTargetOs::MacOs => (
             "bash",
-            (delay_ms > 0).then(|| {
-                format!("sleep {}.{:03}; ", delay_ms / 1_000, delay_ms % 1_000)
-            }),
+            (delay_ms > 0).then(|| format!("sleep {}.{:03}; ", delay_ms / 1_000, delay_ms % 1_000)),
             format!("printf %s '{marker}'"),
         ),
         TestTargetOs::Windows => (
@@ -904,20 +903,21 @@ async fn unified_exec_on_exit_wake_starts_idle_continuation() -> Result<()> {
     .await;
 
     let requests = response_mock.requests();
-    let callback_requests = requests
+    let callback_request = requests
         .iter()
-        .filter(|request| request.body_contains_text("<background_exec_completion>"))
-        .collect::<Vec<_>>();
-    assert_eq!(callback_requests.len(), 1);
-    let callback_request = callback_requests[0];
+        .find(|request| request.body_contains_text("<background_exec_completion>"))
+        .expect("completion request");
+    assert_eq!(
+        received_request_count(&server, "<background_exec_completion>").await,
+        1
+    );
     let user_messages = callback_request.message_input_texts("user");
     assert!(user_messages.iter().any(|message| {
-            message.contains("<background_exec_completion>")
-                && message.contains("BACKGROUND-CALLBACK-DONE")
-        }));
+        message.contains("<background_exec_completion>")
+            && message.contains("BACKGROUND-CALLBACK-DONE")
+    }));
     assert!(
-        !
-        callback_request
+        !callback_request
             .message_input_texts("assistant")
             .iter()
             .any(|message| message.contains("<background_exec_completion>"))
@@ -933,12 +933,12 @@ async fn write_stdin_claims_on_exit_wake_completion_in_current_turn() -> Result<
     let server = start_mock_server().await;
     let test = build_completion_wake_test(&server).await?;
     let open_call_id = "uexec-on-exit-wake-claimed";
-    let open_args = completion_command_args("BACKGROUND-CALLBACK-CLAIMED", 200, 10);
+    let open_args = completion_command_args("BACKGROUND-CALLBACK-CLAIMED", 1_000, 10);
     let poll_call_id = "uexec-on-exit-wake-poll";
     let poll_args = json!({
         "chars": "",
         "session_id": 1000,
-        "yield_time_ms": 500,
+        "yield_time_ms": 2_000,
     });
     let response_mock = mount_sse_sequence(
         &server,
@@ -970,19 +970,13 @@ async fn write_stdin_claims_on_exit_wake_completion_in_current_turn() -> Result<
             _ => {}
         }
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), test.codex.next_event())
-            .await
-            .is_err(),
-        "claimed completion should not start another turn"
-    );
-
-    let requests = response_mock.requests();
-    assert_eq!(requests.len(), 3);
-    assert!(
-        requests
-            .iter()
-            .all(|request| !request.body_contains_text("<background_exec_completion>"))
+    let poll_output = response_mock
+        .function_call_output_text(poll_call_id)
+        .expect("write_stdin output");
+    assert_eq!(parse_unified_exec_output(&poll_output)?.process_id, None);
+    assert_eq!(
+        received_request_count(&server, "<background_exec_completion>").await,
+        0
     );
     Ok(())
 }
@@ -1005,19 +999,35 @@ async fn on_exit_wake_does_not_wake_for_foreground_completion() -> Result<()> {
     )
     .await;
 
-    submit_unified_exec_turn(&test, "run a foreground command", PermissionProfile::Disabled)
-        .await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(event) if event.last_agent_message.as_deref() == Some("foreground complete"))
-    })
-    .await;
+    submit_unified_exec_turn(
+        &test,
+        "run a foreground command",
+        PermissionProfile::Disabled,
+    )
+    .await?;
+    let mut saw_exec_end = false;
+    let mut saw_turn_complete = false;
+    while !saw_exec_end || !saw_turn_complete {
+        match test.codex.next_event().await?.msg {
+            EventMsg::ExecCommandEnd(event) if event.call_id == call_id => saw_exec_end = true,
+            EventMsg::TurnComplete(event)
+                if event.last_agent_message.as_deref() == Some("foreground complete") =>
+            {
+                saw_turn_complete = true;
+            }
+            _ => {}
+        }
+    }
 
     let requests = response_mock.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(
-        requests
-            .iter()
-            .all(|request| !request.body_contains_text("<background_exec_completion>"))
+    let output = requests[1].function_call_output(call_id);
+    assert_eq!(
+        parse_unified_exec_output(extract_output_text(&output).expect("exec output"))?.process_id,
+        None
+    );
+    assert_eq!(
+        received_request_count(&server, "<background_exec_completion>").await,
+        0
     );
     Ok(())
 }

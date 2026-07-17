@@ -721,6 +721,8 @@ impl UnifiedExecProcessManager {
                         if matches!(status, ProcessStatus::Exited { .. }) {
                             status_after_write = Some(status);
                         } else if matches!(err, UnifiedExecError::ProcessFailed { .. }) {
+                            completion_delivery_state
+                                .store(COMPLETION_DELIVERY_CLAIMED, Ordering::Release);
                             process.terminate();
                             self.release_process_id(process_id).await;
                             return Err(err);
@@ -767,6 +769,7 @@ impl UnifiedExecProcessManager {
             .as_ref()
             .is_some_and(DeferredNetworkApproval::is_cancelled)
         {
+            completion_delivery_state.store(COMPLETION_DELIVERY_CLAIMED, Ordering::Release);
             let message =
                 network_denial_message_for_session(session.as_ref(), network_approval.clone())
                     .await;
@@ -774,6 +777,7 @@ impl UnifiedExecProcessManager {
             return Err(fail_process_with_message(process.as_ref(), message));
         }
         if let Some(message) = process.failure_message() {
+            completion_delivery_state.store(COMPLETION_DELIVERY_CLAIMED, Ordering::Release);
             let finish_result = finish_deferred_network_approval_for_session(
                 session.as_ref(),
                 network_approval.clone(),
@@ -802,6 +806,7 @@ impl UnifiedExecProcessManager {
                 process_id,
             } => (Some(process_id), exit_code, call_id),
             ProcessStatus::Exited { exit_code, entry } => {
+                completion_delivery_state.store(COMPLETION_DELIVERY_CLAIMED, Ordering::Release);
                 let call_id = entry.call_id.clone();
                 if let Err(message) =
                     finish_network_approval_after_process_exit_for_entry(&entry).await
@@ -821,12 +826,7 @@ impl UnifiedExecProcessManager {
             }
         };
         if process_id.is_none() {
-            let _ = completion_delivery_state.compare_exchange(
-                COMPLETION_DELIVERY_ARMED,
-                COMPLETION_DELIVERY_CLAIMED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            completion_delivery_state.store(COMPLETION_DELIVERY_CLAIMED, Ordering::Release);
         }
 
         let response = ExecCommandToolOutput {
