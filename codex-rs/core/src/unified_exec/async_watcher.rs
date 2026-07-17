@@ -175,25 +175,24 @@ pub(crate) fn spawn_exit_watcher(
         }
 
         if on_exit == ExecCommandOnExit::Wake {
-            while completion_delivery_state.load(Ordering::Acquire)
-                == COMPLETION_DELIVERY_PENDING
-            {
+            while completion_delivery_state.load(Ordering::Acquire) == COMPLETION_DELIVERY_PENDING {
                 tokio::task::yield_now().await;
             }
-            loop {
+            if completion_delivery_state.load(Ordering::Acquire) != COMPLETION_DELIVERY_ARMED {
+                return;
+            }
+            let turn_done = {
                 let active_turn = session_ref.active_turn.lock().await;
-                let turn_done = active_turn
+                active_turn
                     .as_ref()
                     .and_then(|turn| turn.task.as_ref())
                     .map(|task| {
                         let mut turn_done = Box::pin(Arc::clone(&task.done).notified_owned());
                         turn_done.as_mut().enable();
                         turn_done
-                    });
-                drop(active_turn);
-                let Some(turn_done) = turn_done else {
-                    break;
-                };
+                    })
+            };
+            if let Some(turn_done) = turn_done {
                 turn_done.await;
             }
             if completion_delivery_state
@@ -211,14 +210,11 @@ pub(crate) fn spawn_exit_watcher(
                     exit_code,
                     callback_output,
                 ));
-                if let Err(rejection) = session_ref
-                    .try_start_turn_if_idle(vec![notification])
-                    .await
-                {
-                    session_ref
-                        .inject_no_new_turn(rejection.into_input(), /*current_turn_context*/ None)
-                        .await;
-                }
+                session_ref
+                    .input_queue
+                    .enqueue_response_item(notification)
+                    .await;
+                session_ref.maybe_start_turn_for_pending_work().await;
             }
         }
     });

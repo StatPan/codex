@@ -46,13 +46,9 @@ impl ContextualUserFragment for InterAgentCompletionMessage {
             self.sender.as_str(),
             TruncationPolicy::Tokens(AGENT_PATH_MAX_TOKENS),
         );
-        let payload = truncate_text(
-            &self.payload,
-            TruncationPolicy::Tokens(PAYLOAD_MAX_TOKENS),
-        );
+        let payload = truncate_text(&self.payload, TruncationPolicy::Tokens(PAYLOAD_MAX_TOKENS));
         format!(
-            "Message Type: FINAL_ANSWER\nTask name: {}\nSender: {}\nPayload:\n{}",
-            task_name, sender, payload,
+            "Message Type: FINAL_ANSWER\nTask name: {task_name}\nSender: {sender}\nPayload:\n{payload}",
         )
     }
 }

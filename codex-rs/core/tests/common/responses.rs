@@ -332,6 +332,17 @@ impl ResponsesRequest {
     }
 }
 
+pub async fn received_request_count(server: &MockServer, text: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(ResponsesRequest)
+        .filter(|request| request.body_contains_text(text))
+        .count()
+}
+
 pub(crate) fn output_value_to_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),

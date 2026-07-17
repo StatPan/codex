@@ -1,6 +1,6 @@
-use codex_protocol::protocol::AgentStatus;
 use super::ContextualUserFragment;
 use super::bounded_text::truncate_json_string;
+use codex_protocol::protocol::AgentStatus;
 
 const AGENT_REFERENCE_MAX_TOKENS: usize = 100;
 const STATUS_PAYLOAD_MAX_TOKENS: usize = 800;
@@ -40,10 +40,9 @@ impl ContextualUserFragment for SubagentNotification {
             AgentStatus::Completed(Some(message)) => AgentStatus::Completed(Some(
                 truncate_json_string(message, STATUS_PAYLOAD_MAX_TOKENS),
             )),
-            AgentStatus::Errored(error) => AgentStatus::Errored(truncate_json_string(
-                error,
-                STATUS_PAYLOAD_MAX_TOKENS,
-            )),
+            AgentStatus::Errored(error) => {
+                AgentStatus::Errored(truncate_json_string(error, STATUS_PAYLOAD_MAX_TOKENS))
+            }
             AgentStatus::Completed(None) => AgentStatus::Completed(None),
             AgentStatus::PendingInit => AgentStatus::PendingInit,
             AgentStatus::Running => AgentStatus::Running,

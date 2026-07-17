@@ -1,8 +1,8 @@
-use codex_protocol::AgentPath;
-use codex_protocol::protocol::AgentStatus;
 use crate::context::ContextualUserFragment;
 use crate::context::InterAgentCompletionMessage;
 use crate::context::SubagentNotification;
+use codex_protocol::AgentPath;
+use codex_protocol::protocol::AgentStatus;
 
 const ERROR_NEXT_ACTION: &str = "This agent's turn failed. If you still need this agent, use the available collaboration tools to give it another task.";
 

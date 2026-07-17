@@ -34,7 +34,7 @@ pub(crate) struct TurnInputQueue {
 /// Session-scoped pending input storage and active-turn mailbox delivery coordination.
 pub(crate) struct InputQueue {
     activity_tx: watch::Sender<InputQueueActivity>,
-    mailbox_pending_mails: Mutex<VecDeque<InterAgentCommunication>>,
+    mailbox_pending_mails: Mutex<VecDeque<TurnInput>>,
 }
 
 impl InputQueue {
@@ -76,7 +76,15 @@ impl InputQueue {
         self.mailbox_pending_mails
             .lock()
             .await
-            .push_back(communication);
+            .push_back(TurnInput::InterAgentCommunication(communication));
+        self.activity_tx.send_replace(InputQueueActivity::Mailbox);
+    }
+
+    pub(crate) async fn enqueue_response_item(&self, item: ResponseItem) {
+        self.mailbox_pending_mails
+            .lock()
+            .await
+            .push_back(TurnInput::ResponseItem(item));
         self.activity_tx.send_replace(InputQueueActivity::Mailbox);
     }
 
@@ -89,16 +97,14 @@ impl InputQueue {
             .lock()
             .await
             .iter()
-            .any(|mail| mail.trigger_turn)
+            .any(|input| match input {
+                TurnInput::InterAgentCommunication(mail) => mail.trigger_turn,
+                TurnInput::UserInput { .. } | TurnInput::ResponseItem(_) => true,
+            })
     }
 
     pub(crate) async fn drain_mailbox_input_items(&self) -> Vec<TurnInput> {
-        self.mailbox_pending_mails
-            .lock()
-            .await
-            .drain(..)
-            .map(TurnInput::InterAgentCommunication)
-            .collect()
+        self.mailbox_pending_mails.lock().await.drain(..).collect()
     }
 
     pub(crate) async fn turn_state_for_sub_id(

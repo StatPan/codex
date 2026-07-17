@@ -28,6 +28,7 @@ use core_test_support::responses::mount_response_once_match;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::namespace_child_tool;
+use core_test_support::responses::received_request_count;
 use core_test_support::responses::sse;
 use core_test_support::responses::sse_response;
 use core_test_support::responses::start_mock_server;
@@ -108,12 +109,6 @@ fn log_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.split_ascii_whitespace()
         .find_map(|field| field.strip_prefix(&prefix))
         .map(|value| value.trim_matches('"'))
-}
-
-fn has_subagent_notification(req: &ResponsesRequest) -> bool {
-    req.message_input_texts("user")
-        .iter()
-        .any(|text| text.contains("<subagent_notification>"))
 }
 
 fn tool_parameter_description(tool: &Value, parameter_name: &str) -> Option<String> {
@@ -893,8 +888,11 @@ async fn subagent_notification_is_included_without_wait() -> Result<()> {
     .await;
     test.submit_turn(TURN_2_NO_WAIT_PROMPT).await?;
 
-    let turn2_requests = wait_for_requests(&turn2).await?;
-    assert_eq!(turn2_requests.iter().filter(|req| has_subagent_notification(req)).count(), 1);
+    let _ = wait_for_requests(&turn2).await?;
+    assert_eq!(
+        received_request_count(&server, "<subagent_notification>").await,
+        1
+    );
 
     Ok(())
 }
@@ -929,11 +927,9 @@ async fn multi_agent_v1_completion_starts_an_idle_continuation() -> Result<()> {
         _ => None,
     })
     .await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), test.codex.next_event())
-            .await
-            .is_err(),
-        "completion should not start another turn"
+    assert_eq!(
+        received_request_count(&server, "<subagent_notification>").await,
+        1
     );
 
     Ok(())
@@ -1438,23 +1434,23 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     );
     if matches!(parent_state, ParentCompletionState::Busy) {
         mount_sse_once_match(
-                &server,
-                |req: &wiremock::Request| {
-                    body_contains(req, TURN_2_NO_WAIT_PROMPT)
-                        && !body_contains(req, "Message Type: FINAL_ANSWER")
-                },
-                sse(vec![
-                    ev_response_created("resp-parent-busy-wait"),
-                    ev_function_call_with_namespace(
-                        "wait-agent-call",
-                        MULTI_AGENT_V2_NAMESPACE,
-                        "wait_agent",
-                        "{}",
-                    ),
-                    ev_completed("resp-parent-busy-wait"),
-                ]),
-            )
-            .await;
+            &server,
+            |req: &wiremock::Request| {
+                body_contains(req, TURN_2_NO_WAIT_PROMPT)
+                    && !body_contains(req, "Message Type: FINAL_ANSWER")
+            },
+            sse(vec![
+                ev_response_created("resp-parent-busy-wait"),
+                ev_function_call_with_namespace(
+                    "wait-agent-call",
+                    MULTI_AGENT_V2_NAMESPACE,
+                    "wait_agent",
+                    "{}",
+                ),
+                ev_completed("resp-parent-busy-wait"),
+            ]),
+        )
+        .await;
     }
     let agent_request = mount_sse_once_match(
         &server,
@@ -1522,7 +1518,10 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
             }],
         })])
     );
-    assert_eq!(agent_request.requests().len(), 1);
+    assert_eq!(
+        received_request_count(&server, "Message Type: FINAL_ANSWER").await,
+        1
+    );
 
     Ok(())
 }
